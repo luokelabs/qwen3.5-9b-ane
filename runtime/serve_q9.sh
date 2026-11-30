@@ -6,7 +6,16 @@
 # 2026-11-26 (results 3.25): target rebuilt with GDN_P=16 + 8- and 16-row verify, drafter block 16 (15 drafts);
 # the server verifies 8 or 16 rows per cycle by recent acceptance (DF_ROWS=adaptive, DF_ADAPT=3). Previous config:
 # BUILD=$Q9_MODELS/qwen35-9b-ane/dflash/q9_lut4_gptq_aw_asym_mix128_kvv8 DF=$Q9_MODELS/qwen35-9b-ane/dflash/dflash_lut4_h98304.aimodel
-SRC=$Q9_MODELS/qwen3.5-9b; BUILD=${BUILD:-$Q9_MODELS/qwen35-9b-ane/dflash_v16/q9_lut4_gptq_aw_asym_mix128_i8l8_15b_kvv8}
+# HF_DIR=<local copy of luokelabs/Qwen3.5-9B-ane-16k-research>: serve the prebuilt release (no checkpoint, GPTQ or build needed)
+if [ -n "$HF_DIR" ]; then
+  SRC=$HF_DIR BUILD=${BUILD:-$HF_DIR/target} DF=${DF:-$HF_DIR/dflash/dflash_lut4_h98304_kdq2t16_vk.aimodel}
+  HY_MTP=${HY_MTP-$HF_DIR/mtp/mtp_lut4_h32768_vk.aimodel}; export PP_WEIGHTS=${PP_WEIGHTS:-$HF_DIR/gpu_half}
+  # the release ships the GPU half packed (1.6 GB); rebuild the exact fp16 weights (6.7 GB, ~10 s) on first use
+  if [ "${PP:-1}" = 1 ] && [ ! -d "$PP_WEIGHTS" ]; then
+    $FORGE_PY $Q9/runtime/gh_unpack.py $HF_DIR/gh_packed "$PP_WEIGHTS" >&2 || exit 1
+  fi
+fi
+SRC=${SRC:-$Q9_MODELS/qwen3.5-9b}; BUILD=${BUILD:-$Q9_MODELS/qwen35-9b-ane/dflash_v16/q9_lut4_gptq_aw_asym_mix128_i8l8_15b_kvv8}
 # 2026-11-30 (results 3.39): target layers 8-15 INT8 per-channel (rest LUT4): CMMLU 76.4% -> 81.5% (= bf16 / GPU 4-bit),
 # decode -2..-10%. Previous LUT4-only target: BUILD=$Q9_MODELS/qwen35-9b-ane/dflash_v16/q9_lut4_gptq_aw_asym_mix128_kvv8
 # PREFIX_SNAP=512: DeltaNet snapshot every 512 prompt tokens (max 16, 33 MB each): a new question after the same

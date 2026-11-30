@@ -5,7 +5,9 @@ speculative decoding, and to measure it against MLX on the GPU at matched qualit
 fine-tuned. Only the target's weights are quantized, and greedy output is the target's own.
 
 Built on [anemll-forge](https://github.com/Anemll/anemll-forge) (MIT). Our changes to it are in
-`patches/anemll-forge/`. No weights are shipped. You build them from the public checkpoints.
+`patches/anemll-forge/`. Prebuilt weights (9.3 GB) are at
+[luokelabs/Qwen3.5-9B-ane-16k-research](https://huggingface.co/luokelabs/Qwen3.5-9B-ane-16k-research); see
+[Prebuilt weights](#prebuilt-weights). Everything can also be rebuilt from the public checkpoints.
 
 ## What is in the build
 
@@ -67,13 +69,32 @@ git clone https://github.com/Anemll/anemll-forge.git "$FORGE"
 git -C "$FORGE" checkout -b q9 703131e
 git -C "$FORGE" am "$Q9"/patches/anemll-forge/*.patch
 # then set up anemll-forge's venv as its README describes
+```
 
+### Prebuilt weights
+
+```bash
+hf download luokelabs/Qwen3.5-9B-ane-16k-research --local-dir "$Q9_MODELS/Qwen3.5-9B-ane-16k-research"
+HF_DIR="$Q9_MODELS/Qwen3.5-9B-ane-16k-research" runtime/serve_q9.sh 16384
+```
+
+This needs no checkpoint, GPTQ or build. The first load compiles the Core AI packages for your Mac. The GPU half of
+the pipelined prefill ships packed (4-bit indices, 1.6 GB); on first start `runtime/gh_unpack.py` rebuilds the exact
+fp16 weights (6.7 GB, about 10 s) into `$HF_DIR/gpu_half`, so the download folder must be writable. `PP=0` skips it.
+
+### Building from the checkpoints
+
+```bash
 hf download Qwen/Qwen3.5-9B --local-dir "$Q9_MODELS/qwen3.5-9b"
 hf download z-lab/Qwen3.5-9B-DFlash --local-dir "$Q9_MODELS/qwen35-9b-dflash"
 ```
 
 anemll-forge writes `embed_tokens_fp16.npy` for a checkpoint. The scripts expect it at
 `$Q9_MODELS/qwen3.5-9b/embed_tokens_fp16.npy`.
+
+GPTQ peaks at ~38 GB of memory with the default calibration size; on a 32 GB Mac, lower `NCAL` in `quant/q9_gptq.sh`
+or expect heavy swapping
+(a smaller calibration set gives slightly different weights than ours).
 
 ## Reproduce
 
@@ -94,6 +115,7 @@ and pauses it when free memory runs low.
    ```
    Pipelined prefill (`PP=1`, the default) also needs the build's effective weights for the GPU. Write them with
    `build/gh_extract.py` (`OUTD=$Q9_MODELS/qwen35-9b-ane/gpu_half`; see its docstring), or serve with `PP=0`.
+   `build/gh_pack.py` writes the packed form shipped in the prebuilt release.
 3. **Drafters.** These are research scripts, so read each docstring first.
    - Head-subset ranking: `build/vocab_rank.py`. After KD, `build/vocab_rank_kd.py` re-ranks by the ANE target's own
      argmax counts.

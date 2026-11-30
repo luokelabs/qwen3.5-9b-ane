@@ -1,0 +1,36 @@
+From 4e7a080645974fa04ec48eb875eabf955dfdbc03 Mon Sep 17 00:00:00 2001
+From: johnz1019 <johnz1019@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 18:16:50 +0800
+Subject: [PATCH] q9: drafter import dir from MTP_DRAFTER_DIR for all drafters
+ (DFlash too)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ scripts/qwen38_server.py | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/scripts/qwen38_server.py b/scripts/qwen38_server.py
+index 83c696c..c180395 100644
+--- a/scripts/qwen38_server.py
++++ b/scripts/qwen38_server.py
+@@ -99,7 +99,7 @@ def parse(argv=None):
+     modes.add_argument("--mtp", help="q9 patch: Core AI MTP draft package (mtp_coreai_build.py): speculative decoding "
+                        "with the checkpoint's own MTP head")
+     p.add_argument("--mtp-k", type=int, default=4, help="MTP drafts per cycle (1..7)")
+-    p.add_argument("--dflash", help="q9 patch: Core AI DFlash (v1) drafter package (~/q9-ane/dflash_coreai_build.py); target built with its taps")
++    p.add_argument("--dflash", help="q9 patch: Core AI DFlash (v1) drafter package (q9 repo build/dflash_coreai_build.py); target built with its taps")
+     p.add_argument("--drafter", help="drafter config/selector directory (default: drafter package parent)")
+     args = p.parse_args(argv)
+     if args.plain and args.drafter:
+@@ -357,7 +357,7 @@ class Engine:
+         self.a = a
+         self.pp = None   # q9 patch: ANE + GPU layer-pipelined prefill (pp_prefill.py) for long uncached spans
+         if os.environ.get("PP", "0") == "1" and self.v2:
+-            sys.path.insert(0, os.path.expanduser("~/q9-ane"))
++            sys.path.insert(0, os.path.expanduser(os.environ.get("MTP_DRAFTER_DIR", "~/q9-ane")))
+             from pp_prefill import PP
+             t_pp = time.time()
+             self.pp = PP(self.model, hf, int(os.environ.get("PP_S", "16")), int(os.environ.get("PP_R", "512")), log=log)
+-- 
+2.54.0 (Apple Git-157)
+

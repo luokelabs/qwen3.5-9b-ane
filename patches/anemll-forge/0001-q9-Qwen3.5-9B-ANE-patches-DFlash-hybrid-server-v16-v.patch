@@ -1,0 +1,874 @@
+From d13877b00e18a9bee19b35e61cad6a8cb07811ab Mon Sep 17 00:00:00 2001
+From: johnz1019 <johnz1019@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:52:29 +0800
+Subject: [PATCH 1/2] q9: Qwen3.5-9B ANE patches (DFlash hybrid server, v16
+ verify, memory fixes)
+
+- forge.py: accept any qwen3_5 text config with layers divisible by 4; chunk plan follows the layer count
+- qwen38_server.py: DFlash + MTP hybrid drafting, adaptive 8/16-row verify, prefix snapshots,
+  timeline stash (STASH_MB), keep-warm, pipelined prefill (PP), request lock
+- coreai build/model: GDN_P=16 lazy-commit layout with 8- and 16-row verify entries
+- gptq / lut_common: free activations before the head; row-blocked LUT encode for the 248K-row lm_head
+- tests: launcher shape checks for the 9B; v16_gdn_test.py torch check of the P=16 layout
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ coreai/qwen38_coreai_build.py  |  38 +++--
+ coreai/v16_gdn_test.py         |  61 ++++++++
+ forge.py                       |   7 +-
+ scripts/qwen38_ane_model.py    |   3 +-
+ scripts/qwen38_coreai_model.py |  51 +++++--
+ scripts/qwen38_gptq_27b.py     |   3 +
+ scripts/qwen38_server.py       | 272 ++++++++++++++++++++++++++++++---
+ scripts/qwen3_lut_common.py    |  18 ++-
+ tests/test_launcher.py         |  13 +-
+ 9 files changed, 409 insertions(+), 57 deletions(-)
+ create mode 100644 coreai/v16_gdn_test.py
+
+diff --git a/coreai/qwen38_coreai_build.py b/coreai/qwen38_coreai_build.py
+index 38ae29c..ebd189d 100644
+--- a/coreai/qwen38_coreai_build.py
++++ b/coreai/qwen38_coreai_build.py
+@@ -41,7 +41,11 @@ import qwen38_ane_model as M  # noqa: E402
+ 
+ OUT = Path(os.path.expanduser(os.environ.get("OUT", "~/Models/vq27b/coreai"))) / M.EXPORT_DIR.name
+ CFG = M.cfg()
+-P, C_SUB = 8, 8                                    # pending rows (lazy commit), prefill sub-chunk
++P, C_SUB = int(os.environ.get("GDN_P", "8")), 8   # pending rows (lazy commit), prefill sub-chunk
++# q9 patch: verify entries v<R>_<ctx>k for every R in VERIFY_ROWS (R <= P; R < P pads its pending / conv rows), e.g.
++# GDN_P=16 VERIFY_ROWS=8,16: 8- and 16-row verifies over one state layout, heads h8 / h16
++VROWS = [int(x) for x in os.environ.get("VERIFY_ROWS", str(P)).split(",")]
++assert all(r <= P for r in VROWS), (VROWS, P)
+ TPS = [int(x) for x in os.environ.get("TPS", "64").split(",")]  # prefill entry sizes (rows)
+ # ATT_BLOCK: history slice width of the 8-row verify entries (32K / 64K single-softmax graphs fail ANEC; 2048 is the
+ # fastest on the M6). ATT_BLOCK_PREFILL: the same for the 64-row prefill entries; they gain nothing below 4096 and
+@@ -476,10 +480,15 @@ class GDNW(nn.Module):
+         x = tri_solve(n, torch.cat([vb, kb * torch.exp(cum)], -1), T)
+         u, wk = x[..., :dv], x[..., dv:]
+         crow = torch.cat([cum.reshape(nv, 1, T), torch.zeros(nv, 1, dv - T, dtype=cum.dtype)], 2)
+-        pend_out = torch.cat([kh, u, wk, crow], 1)
++        if T < P:  # q9 patch: a short verify in a longer pending layout: zero rows are never committed
++            pad = lambda t: torch.cat([t, torch.zeros(nv, P - T, t.shape[-1], dtype=t.dtype)], 1)  # noqa: E731
++            pend_out = torch.cat([pad(kh), pad(u), pad(wk), crow], 1)
++        else:
++            pend_out = torch.cat([kh, u, wk, crow], 1)
+         vn = u - wk @ s1
+         o = (qh * torch.exp(cum)) @ s1 + ((qh @ kh.transpose(1, 2)) * pair) @ vn
+-        return self.finish(o, z, T), rows, s1, pend_out
++        rows_out = rows if T == P else torch.cat([rows, torch.zeros(P - T, cdim, dtype=rows.dtype)], 0)
++        return self.finish(o, z, T), rows_out, s1, pend_out
+ 
+     def prefill(self, h, conv_rows, conv_sel, conv_sel_out, rec, pend, commit, commit_last, valid, T: int):
+         """T > P rows, all committed (padding rows: valid = 0 -> no state change). Returns (y, conv rows in the P-row
+@@ -576,7 +585,9 @@ class AttnW(nn.Module):
+             return torch.cat([r * c3 + torch.cat([-r[..., rot // 2:], r[..., :rot // 2]], -1) * s3, rest], -1)
+         qh = rope(qh)
+         kt, vt = rope(kh).permute(1, 0, 2), vh.permute(1, 0, 2)                              # (nkv, T, hd)
+-        qg4 = qh.reshape(T, nkv, grp, hd).permute(1, 2, 0, 3).reshape(nkv, grp * T, hd)
++        # rows (g, t) per KV head. Head-major first, then a contiguous split: with grp == nkv (Ornith 9B: 4 / 4) the
++        # one-step reshape(T, nkv, grp, hd).permute(1, 2, 0, 3) has two equal axes and the ANE lowering swapped them
++        qg4 = qh.permute(1, 0, 2).reshape(nkv, grp * T, hd)
+         causal = (1 - tri(T, False)) * -1e4
+         sc_b = ((qg4 @ kt.transpose(1, 2)) * hd ** -0.5).reshape(nkv, grp * T, T) + causal.repeat(grp, 1)  # rows (g, t)
+         forms = _FORMS_OVERRIDE if _FORMS_OVERRIDE is not None else \
+@@ -770,7 +781,7 @@ class AttnW(nn.Module):
+                     else:
+                         num = num + e_ @ vtile(a, b)
+             o = num / den
+-        o = o.reshape(nkv, grp, T, hd).permute(2, 0, 1, 3).reshape(T, nh * hd) * torch.sigmoid(gate)
++        o = o.reshape(nh, T, hd).permute(1, 0, 2).reshape(T, nh * hd) * torch.sigmoid(gate)
+         o = o.transpose(0, 1).reshape(1, nh * hd, 1, T)
+         if DBG_O:
+             _DBG.append(o)
+@@ -810,7 +821,7 @@ def kv_len(ctx: int, T: int) -> int:
+     65536 - the context's largest block (the runtime binds the verify and prefill entries of a context to the same KV
+     buffers; T is only checked). Longer entries always take the tiled history path, which never forms that tensor: 80K
+     and 100K attention cores compile fully onto the ANE (scripts/m6_long_ctx_attn.py), so they hold their whole context."""
+-    assert T == P or T in prefill_rows(ctx), T
++    assert T == P or T in VROWS or T in prefill_rows(ctx), T
+     if ctx > ANE_MAX_DIM:
+         return ctx
+     return min(ctx, ANE_MAX_DIM - max([P] + prefill_rows(ctx)))
+@@ -1051,7 +1062,7 @@ def build_chunk(ck, layers: list[int], ctxs: list[int], pctxs: list[int], name:
+             raise ValueError(f"ATT_INT8MM_M5 forms {sorted(extra)} must be a subset of ATT_INT8MM (their buffers)")
+     for mode in modes:
+         aliases[mode] = {}
+-        shapes = [(f"v8_{ctx // 1024}k", ctx, 8) for ctx in ctxs]
++        shapes = [(f"v{R}_{ctx // 1024}k", ctx, R) for R in VROWS for ctx in ctxs]
+         shapes += [(f"p{tp}_{ctx // 1024}k", ctx, tp) for ctx in pctxs for tp in prefill_rows(ctx)]
+         for canonical, ctx, rows in shapes:
+             physical = canonical + ("_kvv8" if len(modes) > 1 and mode == "v8" else "")
+@@ -1101,9 +1112,8 @@ def build_chunk(ck, layers: list[int], ctxs: list[int], pctxs: list[int], name:
+ def build_head(ck) -> dict:
+     t0 = time.time()
+     KNOWN_LUTS.clear()
+-    h = Head(ck).eval().to(torch.float16)
+     out = OUT / "head_T8.aimodel"
+-    mb = save_program([("h8", h, ["x"], ["logits"])], out)
++    mb = save_program([(f"h{R}", Head(ck, T=R).eval().to(torch.float16), ["x"], ["logits"]) for R in VROWS], out)
+     print(f"head in {time.time() - t0:.0f}s", flush=True)
+     return {"file": out.name, "mb": round(mb)}
+ 
+@@ -1119,7 +1129,7 @@ def main():
+     ap.add_argument("layers", nargs="?", default="0-3")
+     ap.add_argument("--ctx", default="2048,8192,16384")
+     ap.add_argument("--pctx", default="2048")
+-    ap.add_argument("--plan", default=",".join(f"{i}-{i + 3}" for i in range(0, 64, 4)))
++    ap.add_argument("--plan", default=",".join(f"{i}-{i + 3}" for i in range(0, M.cfg()["num_hidden_layers"], 4)))
+     ap.add_argument("--name", default=None)
+     ap.add_argument("--kv-cache-dtype", choices=("fp16", "v8", "kv8", "both"), default=KV_CACHE_DTYPE)
+     ap.add_argument("--kv-cache-default", choices=("fp16", "v8"), default="v8",
+@@ -1157,8 +1167,8 @@ def main():
+         # holds those rows per context (TPS_LONG above PREFILL_LONG_FROM), TP the largest
+         ptp = {str(c): max(prefill_rows(c)) for c in pctxs}
+         tp = max(ptp.values(), default=0)
+-        man.update({"version": "coreai1", "T": 8, "TP": tp, "ptp": ptp, "pend": P, "taps": TAPS, "ctxs": ctxs,
+-                    "pctxs": pctxs, "kv_len": {str(c): kv_len(c, 8) for c in ctxs},
++        man.update({"version": "coreai1", "T": max(VROWS), "verify_rows": VROWS, "TP": tp, "ptp": ptp, "pend": P,
++                    "taps": TAPS, "ctxs": ctxs, "pctxs": pctxs, "kv_len": {str(c): kv_len(c, P) for c in ctxs},
+                     "pkv_len": {str(c): kv_len(c, ptp[str(c)]) for c in pctxs}, "export": str(M.EXPORT_DIR)})
+         if basis is not None:  # rot1: the build carries its basis (the runtime checks the embedding table and
+             # gives the drafter R for fix B); R.npy and basis.json are copied next to the manifest
+@@ -1191,8 +1201,8 @@ def main():
+             man_path.write_text(json.dumps(man, indent=1))
+             free = shutil.disk_usage(OUT).free / 2**30
+             print(f"   disk free {free:.1f} GiB", flush=True)
+-            if free < 15:
+-                raise SystemExit(f"stopping: disk free {free:.1f} GiB < 15")
++            if free < float(os.environ.get("BUILD_MIN_FREE_GB", "15")):   # q9 patch: env override
++                raise SystemExit(f"stopping: disk free {free:.1f} GiB < {os.environ.get('BUILD_MIN_FREE_GB', '15')}")
+         if not ((OUT / "head_T8.aimodel").exists() or (OUT / "head_T8.aimodelc").exists()):
+             man["head"] = build_head(ck)
+             if a.compile:
+diff --git a/coreai/v16_gdn_test.py b/coreai/v16_gdn_test.py
+new file mode 100644
+index 0000000..562d0f5
+--- /dev/null
++++ b/coreai/v16_gdn_test.py
+@@ -0,0 +1,61 @@
++"""Torch check of the GDN_P=16 lazy-commit layout: mixed 8/16-row verifies with partial acceptance give the same
++outputs as P=8 8-row verifies with full acceptance (one DeltaNet layer, fp32). Run from forge-9b/coreai with the
++build's env (MODEL, EXPORT_DIR, numerics)."""
++import os, sys
++import numpy as np, torch
++sys.argv = sys.argv[:1]
++import qwen38_coreai_build as B
++torch.manual_seed(0)
++ck = B.M.Checkpoint()
++L = 4
++W = B.layer_arrays(ck, L)
++lay = B.LayerW(W, L).eval().half()
++g = lay.mix
++nv, dk, dv, cdim = B.nv, B.dk, B.dv, B.cdim
++N = 64
++H = (torch.randn(1, B.hid, 1, N) * 0.5).half()  # stand-in hidden rows (the layer's normalized input)
++
++
++def run(P, plan):
++    """plan: list of (T, accept k); returns {position: y column} of accepted rows."""
++    B.P = P
++    f = torch.float16; conv = torch.zeros(P + 3, cdim, dtype=f); rec = torch.zeros(nv, dk, dv, dtype=f); pend = torch.zeros(nv, 3 * P + 1, dv, dtype=f)
++    pos, k_prev, out = 0, 0, {}
++    for T, k in plan:
++        h = H[..., pos:pos + T]
++        if h.shape[-1] < T:
++            h = torch.cat([h, torch.zeros(1, B.hid, 1, T - h.shape[-1], dtype=h.dtype)], -1)
++        sel = torch.zeros(3, P + 3, dtype=f); sel[torch.arange(3), k_prev + torch.arange(3)] = 1
++        commit = torch.zeros(1, P, 1, dtype=f); commit[0, :k_prev] = 1
++        last = torch.zeros(1, P, 1, dtype=f)
++        if k_prev:
++            last[0, k_prev - 1] = 1
++        with torch.no_grad():
++            y, rows, s1, pend_out = g.verify(h, conv, sel, rec, pend, commit, last, T)
++        assert rows.shape == (P + 3, cdim) and pend_out.shape == (nv, 3 * P + 1, dv), (rows.shape, pend_out.shape)
++        for j in range(k):
++            out[pos + j] = y[0, :, 0, j].clone()
++        conv, rec, pend, pos, k_prev = rows, s1, pend_out, pos + k, k
++    return out
++
++
++ref = run(8, [(8, 8)] * 8)
++rng = np.random.default_rng(1)
++plan, n = [], 0
++while n < N - 16:
++    T = int(rng.choice([8, 16])); k = int(rng.integers(1, T + 1))
++    plan.append((T, k)); n += k
++got = run(16, plan)
++err = max(float((got[p].float() - ref[p].float()).abs().max() / (ref[p].abs().max().float() + 1e-6)) for p in got)
++print(f"plan {plan}\npositions checked {len(got)}; max relative error {err:.2e}")
++same8 = run(16, [(8, 8)] * 8)
++print("P=16 8-row full-accept vs P=8:", max(float((same8[p].float() - ref[p].float()).abs().max()) for p in same8))
++plan8, n = [], 0
++while n < N - 16:
++    k = int(rng.integers(1, 9)); plan8.append((8, k)); n += k
++got8 = run(8, plan8)
++print("P=8 partial-accept baseline: max relative error",
++      f"{max(float((got8[p].float() - ref[p].float()).abs().max() / (ref[p].abs().max().float() + 1e-6)) for p in got8):.2e}")
++got16f = run(16, [(16, 16)] * 4)
++print("P=16 16-row full-accept: max relative error",
++      f"{max(float((got16f[p].float() - ref[p].float()).abs().max() / (ref[p].abs().max().float() + 1e-6)) for p in got16f):.2e}")
+diff --git a/forge.py b/forge.py
+index 7e7dba6..f26c40c 100644
+--- a/forge.py
++++ b/forge.py
+@@ -82,8 +82,9 @@ def prepare(a):
+     if not (a.model / "config.json").is_file():
+         raise ValueError(f"Missing checkpoint config: {a.model / 'config.json'}")
+     cfg = json.loads((a.model / "config.json").read_text()).get("text_config", {})
+-    if cfg.get("num_hidden_layers") != 64 or cfg.get("hidden_size") != 5120:
+-        raise ValueError("This initial port expects the research checkpoint: 64 layers, hidden_size 5120.")
++    nl = cfg.get("num_hidden_layers")
++    if not isinstance(nl, int) or nl % 4 or cfg.get("full_attention_interval", 4) != 4:
++        raise ValueError("Expected a qwen3_5 text config with a layer count divisible by 4 and full_attention_interval 4.")
+     env = {"MODEL": str(a.model), **NUMERICS}
+     # A cache belongs to its checkpoint, never to an unrelated model in ~/Models.
+     published_embedding = a.model / "embed_tokens_fp16.npy"
+@@ -115,7 +116,7 @@ def prepare(a):
+         if dest.exists():
+             raise ValueError(f"Build destination already exists; choose a new --output: {dest}")
+         env.update(EXPORT_DIR=str(a.export), ANE_OUT=str(a.output), CTX=str(a.ctx),
+-                   CHUNK_PLAN=",".join(f"{i}-{i+3}" for i in range(0, 64, 4)))
++                   CHUNK_PLAN=",".join(f"{i}-{i+3}" for i in range(0, nl, 4)))
+         script, args = "qwen38_ane_model.py", ["build_v3"]
+     else:
+         if a.ctx <= 0:
+diff --git a/scripts/qwen38_ane_model.py b/scripts/qwen38_ane_model.py
+index 012718a..0d871a3 100644
+--- a/scripts/qwen38_ane_model.py
++++ b/scripts/qwen38_ane_model.py
+@@ -44,7 +44,8 @@ V3_KV_IN = os.environ.get("V3_KV_IN", "1") == "1"    # v3 -> "v4": KV caches as
+ V3_PREFILL = int(os.environ.get("V3_PREFILL", "0"))  # >0: second function "prefill" with this many rows (-> "v5")
+ V3_TAG = "v5" if V3_PREFILL else ("v4" if V3_KV_IN else "v3")
+ PREFILL_T = int(os.environ.get("PREFILL_T", "16"))  # v2: tokens per prefill call (T=32 fails to compile at 12 layers)
+-TAPS = [5, 19, 33, 47, 61]                          # v2: hidden states after these layers (DFlash2 drafter features)
++TAPS = ([int(x) for x in os.environ["TAPS"].split(",") if x] if "TAPS" in os.environ
++        else [5, 19, 33, 47, 61])                   # v2: hidden states after these layers (DFlash2 drafter features)
+ STEP_MAX = 3                                        # v2: prompt remainders up to this many tokens use decode steps
+ PREFILL_SPLIT = int(os.environ.get("PREFILL_SPLIT", "64"))  # v2: layers per prefill function (default: the whole chunk)
+ KV_IO = os.environ.get("KV_IO", "0") == "1"                # v2: KV caches as I/O (slower decode) instead of MLState
+diff --git a/scripts/qwen38_coreai_model.py b/scripts/qwen38_coreai_model.py
+index 1fae5df..06eb7e9 100644
+--- a/scripts/qwen38_coreai_model.py
++++ b/scripts/qwen38_coreai_model.py
+@@ -389,6 +389,18 @@ class CoreAIQwen:
+         self.pos, self.pending = 0, 0
+         if shrink and self.ctx != self.ladder[0]:
+             self.resize(self.ladder[0])      # hi = rows kept
++        self._clear_kv()
++
++    def _clear_kv(self):
++        """q9 patch, RESET_CLEAR_KV=1: zero every KV row on reset. Rows past the position are masked, but the INT8 / FP8
++        attention tile scales still see them, so without this a fresh request's logits depend on the previous request.
++        hi = 0 also retires every snapshot (restorable() is then False): a restore would need the cleared rows."""
++        if os.environ.get("RESET_CLEAR_KV", "0") != "1":
++            return
++        for d in self.kv:
++            for v in d.values():
++                v[1][:] = 0
++        self.hi = 0
+ 
+     def snapshot(self):
+         """DeltaNet buffers + position / pending count; the KV cache is masked by position (not copied), so a snapshot
+@@ -657,9 +669,14 @@ class CoreAIQwenBridge(CoreAIQwen):
+             self.chunks.append({"model": model, "fns": fns, "names": dict(aliases), "layers": ch["layers"],
+                                 "gdn_j": ch["gdn_j"], "att_j": ch["att_j"], "taps": ch["taps"], "last": ch["layers"][1]})
+             self.log(f"loaded {ch['file']} ({len(fns)} entries, {time.time() - t0:.0f}s, bridge)")
++        # q9 patch: verify entries v<R>_ for every R in the manifest's verify_rows (GDN_P=16 builds: 8 and 16), each
++        # with its own per-call inputs and head h<R>; a call takes the smallest entry that holds its rows
++        self.vrows = sorted(man.get("verify_rows", [self.T]))
+         self.head_model, hf = self.compile_guide.load(
+-            man["head"]["file"], lambda: self._load(man["head"]["file"], ["h8"], man["head"].get("compiled")))
+-        self.head = hf["h8"]
++            man["head"]["file"], lambda: self._load(man["head"]["file"], [f"h{R}" for R in self.vrows],
++                                                    man["head"].get("compiled")))
++        self.heads = {R: hf[f"h{R}"] for R in self.vrows}
++        self.head = self.heads[self.vrows[0]]
+         ck = M.Checkpoint()
+         import torch
+         self.emb = ck.embed_table()
+@@ -669,9 +686,12 @@ class CoreAIQwenBridge(CoreAIQwen):
+         self.inv = 1.0 / c["rope_parameters"]["rope_theta"] ** (np.arange(0, rot, 2) / rot)
+         # per-call inputs shared by every chunk, in the entries' preferred layouts
+         fns0 = self.chunks[0]["fns"]
+-        v8 = next(f for e, f in fns0.items() if e.startswith("v8_"))
+         buf = lambda f, n: (lambda b: (b, b.np))(f.buffer("input", n))  # noqa: E731
+-        self.inp = {n: buf(v8, n) for n in ("cos", "sin", "conv_sel", "commit", "commit_last", "x")}
++        self.inps = {}
++        for R in self.vrows:
++            vf = next(f for e, f in fns0.items() if e.startswith(f"v{R}_"))
++            self.inps[R] = {n: buf(vf, n) for n in ("cos", "sin", "conv_sel", "commit", "commit_last", "x")}
++        self.inp = self.inps[self.vrows[0]]
+         self.inp["hx"] = buf(self.head, "x")
+         self.pins = {}  # one input set per prefill size (rows)
+         for tp in sorted(set(self.ptp.values())):
+@@ -680,9 +700,10 @@ class CoreAIQwenBridge(CoreAIQwen):
+                 self.pins[tp] = {n: buf(pf, n) for n in (
+                     "cos", "sin", "conv_sel", "commit", "commit_last", "conv_sel_out", "valid", "x")}
+         self.pin = self.pins.get(self.TP, {})
+-        hl = self.head.outputs["logits"]
+-        assert hl["shape"][0] == self.T, f"head logits shape {hl['shape']}"
+-        self.hout = {n: self.head.buffer("output", n) for n in self.head.output_names}
++        for R, hd_ in self.heads.items():
++            assert hd_.outputs["logits"]["shape"][0] == R, f"head h{R} logits shape {hd_.outputs['logits']['shape']}"
++        self.houts = {R: {n: h_.buffer("output", n) for n in h_.output_names} for R, h_ in self.heads.items()}
++        self.hout = self.houts[self.vrows[0]]
+         self.logits = self.hout["logits"].np
+         # DeltaNet states: two sets per chunk; outputs per entry
+         for ch in self.chunks:
+@@ -771,7 +792,8 @@ class CoreAIQwenBridge(CoreAIQwen):
+         key = (entry, self.par)
+         if key not in self._plans:
+             B, prefill = self.B, entry.startswith("p")       # p<rows>_<ctx>k prefill, v8_<ctx>k verify
+-            d = self.pins[int(entry[1:entry.index("_")])] if prefill else self.inp
++            R = int(entry[1:entry.index("_")])
++            d = self.pins[R] if prefill else self.inps[R]
+             shared = {n: v[0] for n, v in d.items() if n not in ("x", "hx")}
+             shared["mask"] = self.mask[0]
+             x, bs = d["x"][0], []
+@@ -783,7 +805,8 @@ class CoreAIQwenBridge(CoreAIQwen):
+                 outs = {**ch["ob"][entry], **{f"{n}_out": b for n, b in nxt.items()}}
+                 bs.append(f.bind(ins, outs))
+                 x = ch["ob"][entry]["y"]
+-            hb = self.head.bind({"x": self.inp["hx"][0] if prefill else x}, self.hout)
++            hb = (self.head.bind({"x": self.inp["hx"][0]}, self.hout) if prefill
++                  else self.heads[R].bind({"x": x}, self.houts[R]))
+             self._plans[key] = (B.Plan(bs), B.Plan([hb]), B.Plan(bs + [hb]))
+         return self._plans[key]
+ 
+@@ -799,24 +822,26 @@ class CoreAIQwenBridge(CoreAIQwen):
+         self.pos, self.pending = 0, 0
+         if shrink and self.ctx != self.ladder[0]:
+             self.resize(self.ladder[0])
++        self._clear_kv()
+ 
+     def call(self, ids):
+         T, n, p0 = self.T, len(ids), self.pos
+         assert 0 < n <= T
+         if not self.fit(p0 + n):
+             raise ValueError(f"{p0 + n} positions exceed the largest context {self.cap(self.ladder[-1])}")
+-        d = self.inp
++        R = min(r for r in self.vrows if r >= n)
++        d = self.inps[R]
+         xw = d["x"][1]
+         xw[:] = 0
+         xw[0, :, 0, :n] = self.emb[ids].T
+-        self._common(d, p0, n, T)
+-        entry = f"v8_{self.ctx // 1024}k"
++        self._common(d, p0, n, R)
++        entry = f"v{R}_{self.ctx // 1024}k"
+         self._plan(entry)[2].run()
+         self._flip()
+         self._last = entry
+         self.stats["calls"] += 1
+         self._n, self._prefill = n, False
+-        return np.array(self.logits[:n])
++        return np.array(self.houts[R]["logits"].np[:n])
+ 
+     def accept(self, k: int):
+         assert 0 <= k <= self._n
+diff --git a/scripts/qwen38_gptq_27b.py b/scripts/qwen38_gptq_27b.py
+index 05ac996..2bb86a1 100644
+--- a/scripts/qwen38_gptq_27b.py
++++ b/scripts/qwen38_gptq_27b.py
+@@ -575,6 +575,9 @@ def main():
+         t = time.time()
+         xs = [text.norm(h).reshape(-1, h.shape[-1]) for h in hs]
+         xs_fp = [text.norm(h).reshape(-1, h.shape[-1]) for h in hs_fp] if ASYM else None
++        del hs, hs_fp  # q9 patch: free the layer activations before the head (32 GB machine)
++        if DEVICE.type == "mps":
++            torch.mps.empty_cache()
+         q, e, log["head_snr"], _ = quantize_linear(lm_head, xs, HEAD, xs_fp, 0, ("lm_head.safetensors", "lm_head"))
+         if EXPORT:
+             from safetensors.torch import save_file
+diff --git a/scripts/qwen38_server.py b/scripts/qwen38_server.py
+index 00a9b49..4523ae2 100644
+--- a/scripts/qwen38_server.py
++++ b/scripts/qwen38_server.py
+@@ -96,6 +96,10 @@ def parse(argv=None):
+     modes = p.add_mutually_exclusive_group()
+     modes.add_argument("--draft", help="Core AI DFlash2 package (default: bundle/drafter/dflash2_lut4_gptq.aimodel)")
+     modes.add_argument("--plain", action="store_true", help="diagnostic target-only generation")
++    modes.add_argument("--mtp", help="q9 patch: Core AI MTP draft package (mtp_coreai_build.py): speculative decoding "
++                       "with the checkpoint's own MTP head")
++    p.add_argument("--mtp-k", type=int, default=4, help="MTP drafts per cycle (1..7)")
++    p.add_argument("--dflash", help="q9 patch: Core AI DFlash (v1) drafter package (~/q9-ane/dflash_coreai_build.py); target built with its taps")
+     p.add_argument("--drafter", help="drafter config/selector directory (default: drafter package parent)")
+     args = p.parse_args(argv)
+     if args.plain and args.drafter:
+@@ -203,8 +207,14 @@ class DraftIngestWindows:
+         keep = np.zeros(len(positions), bool)
+         for a, b in self.ranges:
+             keep |= (positions >= a) & (positions < b)
+-        if keep.any():
+-            self.drafter.add_context(np.asarray(feats)[keep], positions[keep])
++        if keep.all():   # q9 patch: no row copy between ANE calls (a host copy here doubled MTP prefill time)
++            self.drafter.add_context(feats, positions)
++        elif keep.any():
++            idx = np.flatnonzero(keep)
++            if idx[-1] - idx[0] + 1 == len(idx):   # one contiguous run: a view, not a copy
++                self.drafter.add_context(np.asarray(feats)[idx[0]:idx[-1] + 1], positions[idx[0]:idx[-1] + 1])
++            else:
++                self.drafter.add_context(np.asarray(feats)[keep], positions[keep])
+ 
+ 
+ class PrefillProgress:
+@@ -235,6 +245,26 @@ class PrefillProgress:
+                 f"current rate (it slows as the context grows)")
+ 
+ 
++class _TimedLock:
++    """q9 patch: the request lock, remembering when the last request released it (keep-warm window)."""
++    def __init__(self):
++        self._l, self.last = threading.Lock(), time.perf_counter()
++
++    def __enter__(self):
++        self._l.acquire()
++        return self
++
++    def __exit__(self, *exc):
++        self.last = time.perf_counter()
++        self._l.release()
++
++    def acquire(self, blocking=True):
++        return self._l.acquire(blocking)
++
++    def release(self):
++        self._l.release()
++
++
+ class Engine:
+     def __init__(self, a):
+         mdir = Path(os.path.expanduser(a.model_dir))
+@@ -245,7 +275,7 @@ class Engine:
+         if self.runtime == "coreai":
+             cache_format(json.loads((mdir / "manifest.json").read_text()), a.kv_cache_dtype)
+         dpath, ddir, dcfg = None, None, None
+-        if not a.plain:
++        if not a.plain and not a.mtp and not getattr(a, "dflash", None):
+             from hf_release import drafter_paths, check_drafter_pair
+             dpath, ddir = drafter_paths(mdir, a.draft, a.drafter)
+             target = json.loads((mdir / "manifest.json").read_text())
+@@ -281,8 +311,24 @@ class Engine:
+         self.v2 = hasattr(self.model, "snapshot")   # v2 / v3: batched prefill + zero-copy DeltaNet states
+         self.drafter, self.cycles, self.verify_end = None, 0, 0.0
+         self.tm = dict.fromkeys(("draft", "verify", "sample", "ctx", "host"), 0.0)
+-        self.acc_hist = [0] * 8  # accepted drafts per cycle (0..7), this request
+-        if not a.plain:
++        self.acc_hist = [0] * 16  # accepted drafts per cycle (0..15), this request
++        if getattr(a, "dflash", None):  # q9 patch: z-lab DFlash (v1) drafter, 7 drafts per cycle
++            sys.path.insert(0, os.path.expanduser(os.environ.get("MTP_DRAFTER_DIR", "~/q9-ane")))
++            from dflash_drafter import DFlashDrafter
++            self.drafter = DFlashDrafter(os.path.expanduser(a.dflash), self.model, log=log)
++            if os.environ.get("HY_MTP"):   # q9 patch: + the checkpoint's MTP head, picked per cycle (hybrid_drafter.py)
++                from mtp_drafter import MTPDrafter
++                from hybrid_drafter import HybridDrafter
++                mt = MTPDrafter(os.path.expanduser(os.environ["HY_MTP"]), self.model, hf,
++                                k=int(os.environ.get("HY_MTP_K", "5")), log=log)
++                self.drafter = HybridDrafter(self.drafter, mt, self.model, log=log)
++        elif a.mtp:  # q9 patch: the checkpoint's MTP head as the drafter (target head shared)
++            sys.path.insert(0, os.path.expanduser(os.environ.get("MTP_DRAFTER_DIR", "~/q9-ane")))
++            from mtp_drafter import MTPDrafter
++            assert 1 <= a.mtp_k <= self.model.T - 1, a.mtp_k
++            self.drafter = MTPDrafter(os.path.expanduser(a.mtp), self.model, hf, k=a.mtp_k, log=log)
++            self.drafter.attach()
++        elif not a.plain:
+             assert hasattr(self.model, "call"), "--draft needs a v3/v4 build (one T=8 function per chunk)"
+             import dflash2_ane_drafter as D
+             from dflash2_coreai_drafter import CoreAIDrafter
+@@ -309,6 +355,15 @@ class Engine:
+                                                      if getattr(self.drafter, "shared", False) else ""))
+         self.tok = AutoTokenizer.from_pretrained(str(hf))
+         self.a = a
++        self.pp = None   # q9 patch: ANE + GPU layer-pipelined prefill (pp_prefill.py) for long uncached spans
++        if os.environ.get("PP", "0") == "1" and self.v2:
++            sys.path.insert(0, os.path.expanduser("~/q9-ane"))
++            from pp_prefill import PP
++            t_pp = time.time()
++            self.pp = PP(self.model, hf, int(os.environ.get("PP_S", "16")), int(os.environ.get("PP_R", "512")), log=log)
++            log(f"pipelined prefill: ANE layers 0-{self.pp.S - 1} + GPU layers {self.pp.S}-31 (MLX, exact weights), "
++                f"batches of {self.pp.R} rows, for >= {os.environ.get('PP_MIN', '1024')} new tokens "
++                f"({time.time() - t_pp:.0f}s to load)")
+         # usable positions: a Core AI 64K entry holds 65472 KV rows (the ANE caps [history | block] at 65536)
+         self.ctx = min(a.ctx, self.model.cap(self.model.ladder[-1])) if hasattr(self.model, "cap") else a.ctx
+         self.stops = {self.tok.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|endoftext|>")} | {248044}
+@@ -331,10 +386,15 @@ class Engine:
+             self.gdn_states.append([s for j, l in enumerate(range(lo, hi + 1))
+                                     if cfg["layer_types"][l] == "linear_attention" for s in (f"conv{j}", f"rec{j}")])
+         self.fed, self.snaps = [], {}   # snapshots: "system" (before the first user turn), "turn" (before the last header)
++        self.stash = []   # q9 patch (STASH_MB): other conversations' timelines (KV rows + snapshots + drafter ring) in RAM
+         self.user_hdr = self.tok.encode("<|im_start|>user", add_special_tokens=False)
+-        self.lock = threading.Lock()
++        self.lock = _TimedLock()
++        self.pings = 0
++        if float(os.environ.get("KEEPWARM_MS", "0")) and self.runtime == "coreai":
++            threading.Thread(target=self._keepwarm, daemon=True).start()
+         print(f"[{MODEL_ID}] loaded {'batched prefill' if self.v2 else f'{len(names)} chunks'} + head"
+-              f"{' + DFlash2 drafter ' + Path(a.draft).name if a.draft else ''} from "
++              f"{' + DFlash2 drafter ' + Path(a.draft).name if a.draft else ''}"
++              f"{' + MTP drafter ' + Path(a.mtp).name + f' (k={a.mtp_k})' if a.mtp else ''} from "
+               f"{mdir.name} (ctx {a.ctx}) in {time.time() - t:.0f}s", flush=True)
+ 
+     # ---- prompt rendering ----
+@@ -375,6 +435,14 @@ class Engine:
+             self.snaps[key] = {"ids": list(ids), **self.model.snapshot()}
+             if self.drafter is not None:  # the drafter's context ring: which slot holds which position, and the queue
+                 self.snaps[key]["draft"] = (self.drafter.slot_pos.copy(), list(self.drafter.pending))
++            if key.startswith("blk"):  # q9 patch: at most PREFIX_SNAP_MAX block snapshots (33 MB each on q9); the
++                # earliest go first (a question after a document diverges near its end; 'system' covers the start)
++                blks = sorted((len(v["ids"]), k) for k, v in self.snaps.items() if k.startswith("blk"))
++                for _, k in blks[:max(0, len(blks) - int(os.environ.get("PREFIX_SNAP_MAX", "16")))]:
++                    del self.snaps[k]
++                mb = sum(v.nbytes for st in self.snaps[key]["states"] for v in st.values()) / 2**20
++                log(f"[cache] snapshot {key}: {mb:.0f} MB DeltaNet state; held "
++                    f"{sorted((len(v['ids']), k) for k, v in self.snaps.items())}")
+             return
+         self.snaps[key] = {"ids": list(ids), "pos": self.model.pos, "half": getattr(self.model, "half", 0),
+                      "states": [{n: st.read_state(n) for n in names}
+@@ -388,7 +456,13 @@ class Engine:
+                 d = self.drafter
+                 # slots rewritten since the snapshot hold positions of an abandoned continuation: hide them (the
+                 # queued features of the snapshot are written again on the next flush)
+-                d.slot_pos = np.where(d.slot_pos == slot_pos, slot_pos, -1)
++                if int(os.environ.get("PREFIX_SNAP", "0")):
++                    keep = (d.slot_pos >= 0) & (d.slot_pos < len(snap["ids"]))
++                    if pending:
++                        keep &= ~np.isin(d.slot_pos, [p_ for _, p_ in pending])
++                    d.slot_pos = np.where(keep, d.slot_pos, -1)
++                else:
++                    d.slot_pos = np.where(d.slot_pos == slot_pos, slot_pos, -1)
+                 d.pending = list(pending)
+         else:
+             for st, saved in zip(self.model.states, snap["states"]):
+@@ -398,10 +472,113 @@ class Engine:
+             self.model.half = snap.get("half", 0)
+         self.fed = list(snap["ids"])
+ 
++    # ---- q9 patch: timeline stash (STASH_MB) ----
++    # One KV buffer holds one conversation. When a request would throw away >= 1024 cached tokens (an unrelated
++    # conversation, or another one restoring only the shared system prompt), the current timeline is copied to RAM:
++    # KV rows [0, hi), the system / turn / 4 longest block snapshots and the drafter ring. A later prompt that
++    # matches a stashed timeline >= 512 tokens better than the live state swaps it back (KV rows written back, the
++    # rest zeroed as on a cold reset). LRU, at most STASH_MB in total.
++    @staticmethod
++    def _prefix_len(snaps, ids):
++        return max((len(v["ids"]) for v in snaps.values()
++                    if len(ids) > len(v["ids"]) and ids[:len(v["ids"])] == v["ids"]), default=0)
++
++    def _kv_slice(self, name):
++        tr = name.rstrip("0123456789") == "k" and getattr(self.model, "keys_t", False)
++        return (lambda a, n: a[:, :, :n]) if tr else (lambda a, n: a[:, :n])
++
++    def _capture(self):
++        m, t0 = self.model, time.perf_counter()
++        n = m.hi
++        kv = [{k: self._kv_slice(k)(a, n).copy() for k, (_, a) in d.items()} for d in m.kv]
++        blks = sorted((len(v["ids"]), k) for k, v in self.snaps.items() if k.startswith("blk"))[-4:]
++        keep = {k for _, k in blks} | {"system", "turn"}
++        snaps = {k: v for k, v in self.snaps.items() if k in keep and len(v["ids"]) <= n}
++        tl = {"n": n, "kv": kv, "snaps": snaps, "ring": None}
++        nb = sum(a.nbytes for d in kv for a in d.values()) + sum(
++            w.nbytes for v in snaps.values() for st in v["states"] for w in st.values())
++        if self.drafter is not None:
++            d = self.drafter
++            tl.update(ring=[(k.copy(), v.copy()) for k, v in d.ring], slot_pos=d.slot_pos.copy(), pending=list(d.pending))
++            nb += sum(k.nbytes + v.nbytes for k, v in tl["ring"])
++        tl["bytes"] = nb
++        log(f"[stash] saved timeline: {n} KV rows, {len(snaps)} snapshots, {nb / 2**20:.0f} MB in "
++            f"{1e3 * (time.perf_counter() - t0):.0f} ms")
++        return tl
++
++    def _swap_in(self, tl):
++        m, t0, n = self.model, time.perf_counter(), tl["n"]
++        if not m.fit(n):
++            return False
++        for d, saved in zip(m.kv, tl["kv"]):
++            for k, (_, a) in d.items():
++                a[:] = 0
++                self._kv_slice(k)(a, n)[...] = saved[k]
++        m.hi = n
++        self.snaps, self.fed = tl["snaps"], []
++        if self.drafter is not None and tl["ring"] is not None:
++            d = self.drafter
++            for (k, v), (ks, vs) in zip(d.ring, tl["ring"]):
++                k[:] = ks
++                v[:] = vs
++            d.slot_pos, d.pending = tl["slot_pos"].copy(), list(tl["pending"])
++        log(f"[stash] swapped in timeline: {n} KV rows, {len(tl['snaps'])} snapshots in "
++            f"{1e3 * (time.perf_counter() - t0):.0f} ms")
++        return True
++
++    def _stash_swap(self, ids, n, best):
++        cont = n if (n and len(ids) > n and ids[:n] == self.fed) else 0
++        here = max(cont, len(best["ids"]) if best is not None else 0)
++        have = 0 if self.model.hi == 0 else max([len(self.fed)] + [len(v["ids"]) for v in self.snaps.values()])
++        m_, i_ = max(((self._prefix_len(tl["snaps"], ids), i) for i, tl in enumerate(self.stash)), default=(0, -1))
++        swap = m_ >= here + 512
++        save = have >= 1024 and (swap or have - here >= 1024)
++        if save:
++            self.stash.append(self._capture())
++        if swap:
++            tl = self.stash.pop(i_)
++            if not self._swap_in(tl):
++                swap = False
++        cap = int(os.environ.get("STASH_MB", "0")) * 2**20
++        while self.stash and sum(t["bytes"] for t in self.stash) > cap:
++            self.stash.pop(0)
++        return swap
++
++    def _keepwarm(self):
++        """q9 patch (KEEPWARM_MS, KEEPWARM_S): the first ANE call after an idle gap often stalls 300-900 ms. For
++        KEEPWARM_S seconds after a request, run one small private call (chunk 0, smallest verify entry, its own
++        buffers: no model state touched) every KEEPWARM_MS while idle, so a follow-up starts on a warm ANE."""
++        every = float(os.environ["KEEPWARM_MS"]) / 1e3
++        window = float(os.environ.get("KEEPWARM_S", "30"))
++        f = plan = None
++        while True:
++            time.sleep(every)
++            if time.perf_counter() - self.lock.last > window or not self.lock.acquire(blocking=False):
++                continue
++            try:
++                m = self.model
++                g = m.chunks[0]["fns"].get(f"v8_{min(m.ladder) // 1024}k")
++                if g is None:
++                    continue
++                if g is not f:  # first use, or the entry was reloaded after a context switch
++                    f = g
++                    names = getattr(f, "input_names", None) or list(f.inputs)
++                    plan = m.B.Plan([f.bind({n: f.buffer("input", n) for n in names},
++                                            {n: f.buffer("output", n) for n in f.output_names})])
++                plan.run()
++                self.pings += 1
++            except Exception as e:  # noqa: BLE001
++                log(f"[keepwarm] off: {e}")
++                return
++            finally:
++                self.lock.release()
++
+     def _feed(self, ids, ingest=None):
+         """Tokens into the model; logits after the last one (v2+: batched prefill; with the drafter, the tap
+         features go into the drafter's context: every token, or only the rows `ingest` keeps)."""
+         if self.drafter is not None:
++            if hasattr(self.drafter, "note_tokens"):  # MTP: step-1 rows need the next token of every position
++                self.drafter.note_tokens(self.model.pos, ids)
+             return self.model.feed(ids, on_features=ingest or self.drafter.add_context)
+         if self.v2:
+             return self.model.feed(ids)
+@@ -421,9 +598,14 @@ class Engine:
+             show = lambda t: self.tok.decode(t[max(0, j - 12):j + 24], skip_special_tokens=False)  # noqa: E731
+             print(f"[cache] model state {n} tok, prompt {len(ids)} tok, first difference at {j}:\n"
+                   f"   state : {show(self.fed)!r}\n   prompt: {show(ids)!r}", flush=True)
+-        best = max((s_ for s_ in self.snaps.values()
+-                    if len(ids) > len(s_["ids"]) and ids[:len(s_["ids"])] == s_["ids"]),
+-                   key=lambda s_: len(s_["ids"]), default=None)
++        blk = int(os.environ.get("PREFIX_SNAP", "0"))  # q9 patch: block snapshots every PREFIX_SNAP tokens
++        pick = lambda: max((s_ for s_ in self.snaps.values()  # noqa: E731
++                            if len(ids) > len(s_["ids"]) and ids[:len(s_["ids"])] == s_["ids"]
++                            and (not blk or not hasattr(self.model, "restorable") or self.model.restorable(s_))),
++                           key=lambda s_: len(s_["ids"]), default=None)
++        best = pick()
++        if int(os.environ.get("STASH_MB", "0")) and self.v2 and self._stash_swap(ids, n, best):
++            n, best = len(self.fed), pick()
+         if n and len(ids) > n and ids[:n] == self.fed and (best is None or n >= len(best["ids"])):
+             reused, how = n, "continue (model state is a prefix of the prompt)"
+         elif best is not None:
+@@ -432,9 +614,14 @@ class Engine:
+             reused, how = len(self.fed), f"restore '{key}' snapshot"
+         else:
+             self.model.reset()
++            if os.environ.get("RESET_CLEAR_KV", "0") == "1":   # q9 patch: the reset cleared the KV rows they need
++                self.snaps.clear()
+             if self.drafter is not None:
+                 self.drafter.reset()
+             self.fed, reused, how = [], 0, "cold (no reusable state)"
++        if blk:  # rows >= reused get rewritten: every longer snapshot loses its KV rows (one KV timeline)
++            for k_ in [k_ for k_, v_ in self.snaps.items() if len(v_["ids"]) > reused]:
++                del self.snaps[k_]
+         log(f"request: prompt {len(ids)} tok | cache: {how}, reused {reused} | prefilling {len(ids) - reused} tok ...")
+         t_pre = time.perf_counter()
+         turn_cut = max((i for i, t in enumerate(ids) if t == self.im_start), default=0)
+@@ -445,11 +632,35 @@ class Engine:
+             cuts.append((sys_cut, "system"))
+         if turn_cut > reused:
+             cuts.append((turn_cut, "turn"))
++        snap_ends = [c for c, _ in cuts]   # drafter ingest windows: only the system / turn cuts and the prompt end
++        if blk:  # q9 patch: a document followed by a different question reuses everything up to the last block
++            done_ = {c for c, _ in cuts}
++            cuts += [(c, f"blk{c}") for c in range(blk * (reused // blk + 1), turn_cut, blk) if c not in done_]
+         logits, i = None, reused
+         ingest = None
+         if self.drafter is not None and os.environ.get("DRAFT_INGEST", "window") != "all":
+-            ingest = DraftIngestWindows(self.drafter, [c for c, _ in cuts] + [len(ids)])
++            ingest = DraftIngestWindows(self.drafter, snap_ends + [len(ids)])
+         progress = PrefillProgress(len(ids) - reused, reused)
++        if self.pp is not None and len(ids) - reused >= int(os.environ.get("PP_MIN", "1024")):
++            # q9 patch: pipelined prefill (pp_prefill.py): same cuts, snapshots and drafter rows, one pass
++            if self.drafter is not None and hasattr(self.drafter, "note_tokens"):
++                self.drafter.note_tokens(self.model.pos, ids[reused:])
++            hy = self.drafter is not None and hasattr(self.drafter, "mt")
++            if hy:
++                self.drafter.nf = len(self.model.taps) * 4096
++            sink = ingest or (self.drafter.add_context if self.drafter is not None else None)
++
++            def on_snap(c, key, snap):
++                real = self.model.snapshot
++                self.model.snapshot = lambda: snap
++                try:
++                    self._snapshot(key, ids[:c])
++                finally:
++                    self.model.snapshot = real
++            logits = self.pp.segment(ids, reused, len(ids), sorted(cuts), sink, hy, on_snap)
++            self.fed.extend(ids[reused:])
++            i, cuts = len(ids), []      # snapshots were taken inside the segment
++            log(f"[pp] {self.pp.last}")
+         for cut, key in sorted(cuts) + [(len(ids), None)]:
+             while cut > i:  # feed up to the snapshot point in slices (same calls: slices are whole blocks), then snapshot
+                 j = min(cut, i + progress.slice) if progress.slice else cut
+@@ -506,7 +717,7 @@ class Engine:
+     def accept_rate(self):
+         """Share of drafted tokens accepted this request (7 drafts per cycle), %."""
+         c = sum(self.acc_hist)
+-        return 100.0 * sum(k * v for k, v in enumerate(self.acc_hist)) / max(1, 7 * c)
++        return 100.0 * sum(k * v for k, v in enumerate(self.acc_hist)) / max(1, getattr(self.drafter, "K", 7) * c)
+ 
+     def cycle_ms(self):
+         """Mean ms per draft cycle by phase: drafter propose, target verify, accept / sampling, context update (drafter
+@@ -530,12 +741,25 @@ class Engine:
+         t0 = time.perf_counter()
+         if t0 < self.verify_end + DRAFT_GAP:           # see DRAFT_GAP; counted in the draft phase
+             time.sleep(self.verify_end + DRAFT_GAP - t0)
+-        drafts = [int(t) for t in d.propose(anchor, p)[0]]
++        use16 = True
++        if getattr(d, "T", 8) > 8:   # q9 patch: a 16-block drafter: verify 8 rows (7 drafts) or 16 (15) per cycle
++            mode = os.environ.get("DF_ROWS", "adaptive")
++            thr = float(os.environ.get("DF_ADAPT", "3"))
++            use16 = mode == "16" or (mode == "adaptive" and self.k_ema is not None and self.k_ema >= thr)
++            self.rows16 += use16
++        if getattr(d, "d8", None) is not None:   # the 8-row draft entry only for low acceptance (prose / zh): its 7
++            # drafts are a little worse than the first 7 of the 16-block entry, which matters when runs are long
++            low = self.k_ema is None or self.k_ema < float(os.environ.get("DF_D8", "2"))
++            drafts = [int(t) for t in d.propose(anchor, p, rows8=not use16 and low)[0]]
++        else:
++            drafts = [int(t) for t in d.propose(anchor, p)[0]]
++        if not use16:
++            drafts = drafts[:7]
+         t1 = time.perf_counter()
+         lg = m.call([anchor] + drafts)
+         t2 = self.verify_end = time.perf_counter()
+-        k, nxt = 0, None
+-        while k < 7:
++        k, nxt, nd = 0, None, len(drafts)
++        while k < nd:
+             temp, top_p, top_k, presence = samp
+             h = None if hist is None else hist + drafts[:k]           # row k's context: output + accepted drafts
+             dk, dist = drafts[k], self.dist(lg[k], temp, top_p, top_k, seen, presence, h, dry)
+@@ -561,8 +785,10 @@ class Engine:
+             seen[dk] = 1.0
+             k += 1
+         if nxt is None:
+-            nxt = self.sample(lg[7], *samp[:3], rng, seen, samp[3], None if hist is None else hist + drafts, dry)
++            nxt = self.sample(lg[nd], *samp[:3], rng, seen, samp[3], None if hist is None else hist + drafts, dry)
+         t3 = time.perf_counter()
++        if hasattr(d, "note_tokens"):
++            d.note_tokens(p, [anchor] + drafts[:k])
+         d.add_context(m.features(k + 1), np.arange(p, p + k + 1))
+         m.accept(k + 1)
+         t4 = time.perf_counter()
+@@ -570,6 +796,10 @@ class Engine:
+             self.tm[key] += dt
+         self.cycles += 1
+         self.acc_hist[k] += 1
++        # k counts only up to 7 when 7 drafts were verified: a full 7 is evidence for longer runs, so it counts high
++        kk = k if nd > 7 or k < 7 else float(os.environ.get("DF_FULL7", "8"))
++        a_ = float(os.environ.get("DF_EMA", "0.3"))
++        self.k_ema = kk if self.k_ema is None else (1 - a_) * self.k_ema + a_ * kk
+         return drafts[:k] + [nxt], [anchor] + drafts[:k]
+ 
+     def think_budget(self, thinking, effort, max_tokens):
+@@ -596,7 +826,9 @@ class Engine:
+         dry = (self.a.dry if dry is None else float(dry), self.a.dry_base, self.a.dry_allowed)
+         seen = np.zeros(len(logits), np.float64)
+         self.cycles, self.loop = 0, 0
+-        self.acc_hist = [0] * 8
++        self.acc_hist = [0] * 16
++        self.k_ema = None   # q9 patch: running mean of accepted drafts (DF_ROWS=adaptive), reset per request
++        self.rows16 = 0     # cycles verified with the 16-row entry, this request
+         self.tm = dict.fromkeys(("draft", "verify", "sample", "ctx", "host"), 0.0)
+         t_host = time.perf_counter()
+         next_check, next_log = 64, time.time() + 10
+@@ -928,7 +1160,7 @@ def make_handler(engine):
+                 except Exception as e:  # noqa: BLE001
+                     return self._json(400, {"error": {"message": f"template error: {e}"}})
+                 # a verify writes T = 8 rows past the committed position; plain decode one
+-                room = engine.ctx - len(ids) - (8 if engine.drafter is not None else 1)
++                room = engine.ctx - len(ids) - (getattr(engine.drafter, "T", 8) if engine.drafter is not None else 1)
+                 if room <= 0:
+                     return self._json(400, {"error": {"message": f"prompt is {len(ids)} tokens; context is {engine.ctx}",
+                                                       "code": "context_length_exceeded"}})
+@@ -1012,7 +1244,7 @@ def make_handler(engine):
+                 print(f"[{time.strftime('%H:%M:%S')}] prompt {len(ids)} (cached {reused}, prefill "
+                       f"{len(ids) - reused} in {t_pre:.1f}s) | gen {n} in {dt:.1f}s ({n / max(dt, 1e-9):.1f} tok/s"
+                       + (f", {n / max(1, engine.cycles):.2f} tok/verify, accept {engine.accept_rate():.0f}% "
+-                         f"(accepted/7 per cycle: {engine.accept_hist()}), {engine.cycle_ms()}" if engine.drafter is not None else "")
++                         f"(accepted per cycle: {engine.accept_hist()}; 16-row cycles {engine.rows16}{'; ' + engine.drafter.summary() if hasattr(engine.drafter, 'summary') else ''}), {engine.cycle_ms()}" if engine.drafter is not None else "")
+                       + ") | "
+                       + (f"LOOP period {engine.loop} stopped | " if engine.loop else "")
+                       + (f"THINK closed at {engine.think_forced} (budget) | " if engine.think_forced else "")
+diff --git a/scripts/qwen3_lut_common.py b/scripts/qwen3_lut_common.py
+index 9d40c22..30c2979 100644
+--- a/scripts/qwen3_lut_common.py
++++ b/scripts/qwen3_lut_common.py
+@@ -285,13 +285,21 @@ def encode(rnd, q):
+         return None, (q / s).round().clamp(-127, 127).to(torch.int8).cpu(), s.reshape(-1).half().cpu()
+     if c.dim() == 2 and cd == 1 and c.shape[0] > 1:
+         raise ValueError("per-group LUTs are not exported")
+-    qn = q / s if s is not None else q
+     cout, cin = q.shape
+     lut = c.reshape(-1, cd)
+-    v = qn.reshape(cout // cd, cd, cin).permute(0, 2, 1).reshape(-1, cd)
+-    step = 1 << 18
+-    idx = torch.cat([torch.cdist(v[i:i + step].float(), lut.float()).argmin(1) for i in range(0, len(v), step)])
+-    return (lut.half().cpu(), idx.reshape(cout // cd, cin).to(torch.uint8).cpu(),
++    # q9 patch: row blocks, so big matrices (lm_head 248K x 4096) never materialize q / s and v at full size
++    rb = max(cd, ((1 << 26) // max(cin, 1)) // cd * cd)
++    parts = []
++    for r in range(0, cout, rb):
++        qb = q[r:r + rb]
++        qn = qb / s[r:r + rb] if s is not None and s.numel() > 1 else (qb / s if s is not None else qb)
++        v = qn.reshape(-1, cd, cin).permute(0, 2, 1).reshape(-1, cd)
++        step = 1 << 18
++        parts.append(torch.cat([torch.cdist(v[i:i + step].float(), lut.float()).argmin(1).to(torch.uint8).cpu()
++                                for i in range(0, len(v), step)]))
++        del qb, qn, v
++    idx = torch.cat(parts)
++    return (lut.half().cpu(), idx.reshape(cout // cd, cin).cpu(),
+             None if s is None else s.reshape(-1).half().cpu())
+ 
+ 
+diff --git a/tests/test_launcher.py b/tests/test_launcher.py
+index 144add5..23a5e52 100644
+--- a/tests/test_launcher.py
++++ b/tests/test_launcher.py
+@@ -46,8 +46,19 @@ class LauncherTests(unittest.TestCase):
+ 
+     def test_model_shape_rejected(self):
+         (self.model / "config.json").write_text('{"text_config": {"hidden_size": 1024}}')
+-        with self.assertRaisesRegex(ValueError, "64 layers"):
++        with self.assertRaisesRegex(ValueError, "layer count divisible by 4"):
+             forge.prepare(self.args("convert", "--export", str(self.root), "--output", str(self.root / "out")))
++        (self.model / "config.json").write_text('{"text_config": {"hidden_size": 4096, "num_hidden_layers": 30}}')
++        with self.assertRaisesRegex(ValueError, "layer count divisible by 4"):
++            forge.prepare(self.args("convert", "--export", str(self.root), "--output", str(self.root / "out")))
++
++    def test_chunk_plan_follows_layer_count(self):
++        (self.model / "config.json").write_text(json.dumps({"text_config": {
++            "hidden_size": 4096, "num_hidden_layers": 32, "full_attention_interval": 4}}))
++        export = self.root / "export9b"
++        export.mkdir()
++        _, env = forge.prepare(self.args("convert", "--export", str(export), "--output", str(self.root / "b9")))
++        self.assertEqual(env["CHUNK_PLAN"].split(","), [f"{i}-{i + 3}" for i in range(0, 32, 4)])
+ 
+     def test_server_uses_loopback_and_checkpoint_specific_cache(self):
+         build = self.root / "build"
+-- 
+2.54.0 (Apple Git-157)
+

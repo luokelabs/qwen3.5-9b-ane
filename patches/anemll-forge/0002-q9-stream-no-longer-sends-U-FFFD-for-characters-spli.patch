@@ -1,0 +1,43 @@
+From ed00f58829da0f12b4b49dfb1a6603a40082e9d6 Mon Sep 17 00:00:00 2001
+From: johnz1019 <johnz1019@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 14:27:09 +0800
+Subject: [PATCH 2/2] q9: stream no longer sends U+FFFD for characters split
+ across tokens
+
+A token ending inside a multi-byte character decoded to U+FFFD, which was streamed, and the completed
+character was then skipped. Hold the partial tail back until the next token completes it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ scripts/qwen38_server.py | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/scripts/qwen38_server.py b/scripts/qwen38_server.py
+index 4523ae2..83c696c 100644
+--- a/scripts/qwen38_server.py
++++ b/scripts/qwen38_server.py
+@@ -841,7 +841,9 @@ class Engine:
+                     break
+                 out.append(nxt)
+                 seen[nxt] = 1.0
+-                full = self.tok.decode(out, skip_special_tokens=False)
++                # q9 fix: a token can end inside a multi-byte character (decodes to U+FFFD); hold that tail back
++                # until the next token completes it, or the stream sends U+FFFD and then skips the real character
++                full = self.tok.decode(out, skip_special_tokens=False).rstrip("\ufffd")
+                 delta, text = full[len(text):], full
+                 if stop and any(s_ in text for s_ in stop):
+                     text = text[:min(text.index(s_) for s_ in stop if s_ in text)]
+@@ -878,7 +880,9 @@ class Engine:
+                 self.fed.extend(seq)
+                 out.extend(self.think_stop)
+                 seen[self.think_stop] = 1.0
+-                full = self.tok.decode(out, skip_special_tokens=False)
++                # q9 fix: a token can end inside a multi-byte character (decodes to U+FFFD); hold that tail back
++                # until the next token completes it, or the stream sends U+FFFD and then skips the real character
++                full = self.tok.decode(out, skip_special_tokens=False).rstrip("\ufffd")
+                 delta, text = full[len(text):], full
+                 log(f"[think] reasoning budget {think_budget} reached at {self.think_forced} tokens: thinking closed")
+                 if on_text(delta) is False:
+-- 
+2.54.0 (Apple Git-157)
+

@@ -44,6 +44,47 @@
 4. 导出器里哪些开关会改 GDN 那段的形状写法？比如 `GDN_FAST=0`、`V3_*`、`GDN_P`。我们可以挨个试。
 5. ~~`eval/bounds_bench.py` 的中文 40 题缺题目文件~~：`1a3fd62` 已补上 `eval/zh_holdout40.json`，M4 GPU 的中文、采样、思考三项可以补测，还没测。
 
+## 12-01 下午：单层探针和 M4 测试包
+
+### 单层探针（替身权重，只看图能不能编过）
+
+用 `gpu_half` 的 FP16 权重按发布版的写法量化，导出 L16–19 再编译，看编译缓存里 `ANE_region_` / `GPU_region_` 的个数（`regions.sh`）。
+
+| 探针 | 注意力 `ATT_INT8MM` | 结果 |
+|---|---|---|
+| L16–19 整包，6 个入口，8K+16K | 发布版 `s8,s8b,sm8,pvf8` | ANE 0 / GPU 30，编不过 |
+| 同上 | `s8,s8b` | **ANE 6 / GPU 0，全部编过** |
+| 同上，大矩阵全 INT8 | `s8,s8b` | ANE 6 / GPU 0 |
+| 单个注意力层（L19） | 空（FP16） | 编过 |
+| 单个 GDN 层，缩放并进 LUT / GDN 4 维 / qkv 拆三个 conv | `s8,s8b` | 都编过 |
+
+探针里 GDN 用原来的 2 维写法也编过了，所以上面第 4 条的二分结果可能被别的因素干扰了。探针里 FP8 是唯一稳定复现的失败原因。
+
+### M4 测试包 `luokelabs/Qwen3.5-9B-ane-m4-test`（`83a3788`）
+
+按 README 打了 `anemll-forge-m4-gdn-cm.diff`、换了 `pp_prefill.py`，`COREAI_ALLOW_PRE_M5=1 forge.py compile` 跑完：
+
+| 包 | 结果 |
+|---|---|
+| 8 个层包 | 全部 `MLIR MPS to ANEC conversion failed`，每个 ANE 0 / GPU 30，退到 GPU |
+| `head_T8` | ANE 2 / GPU 0 |
+
+单拿 `chunk_L16-19` 的 `v8_8k` 也编不过。二分加沿输入往上追，第一个编不过的算子是：
+
+```
+%416 = coreai.reshape(%415) : tensor<1x8192x1x8xf16> -> tensor<8192x8xf16>   # 第 17 层，GDN in_proj_qkv 的 conv 输出
+```
+
+后面接的就是旧写法：`transpose → [8,8192]`、和 `conv_rows @ conv_sel` 的结果 concat 成 `[11,8192]`、再 transpose、reshape 回 4 维做 conv。
+
+**原因：这个包导出时 `GDN_CM` 没有生效。**
+
+- 函数输入里的 conv 状态是 2 维 `tensor<19x8192xf16>`，不是 README 说的 `(1, cdim, 1, P+3)`；
+- `manifest.json` 里 8 个层包的 `numerics` 都没有 `GDN_CM`（补丁会在开了 `GDN_CM` 时写进去）；
+- 构建脚本 `build/q9_build_m4.sh` 第 19 行有 `GDN_CM=1`，但包不是按它导出的，或者导出时没用打了补丁的 forge。
+
+所以速度没测（层包都在 GPU 上），DFlash 也还没试。请重新导出一份带 `GDN_CM=1` 的层包。
+
 ## 附：脚本（都在 `notes/m4-scripts/`）
 
 环境变量：`FORGE_DIR`（anemll-forge 目录，默认 `~/forge-9b`）；`Q9_SCRATCH`（`bisect.sh`、`cone.py`、`fresh_load.sh` 要求 `ane_load.py` 和截断出的包放在这里，默认 `~/q9-work/scratch`）。

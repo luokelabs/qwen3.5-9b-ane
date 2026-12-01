@@ -152,6 +152,34 @@ forge 先 checkout 两个文件，再打包里的 `anemll-forge-m4-gdn-cm.diff`�
 
 原始结果在 `~/q9-work/results/m4_ane_v3_pp0_{speed,power}.json` 和 `q9_bnd_greedy_m4_ane_v3_pp0.json`，编译日志是 `~/q9-work/m4test3_compile.log`。
 
+### 散文和中文为什么慢：不带草稿、少猜草稿两项实测（12-01 晚）
+
+都用第 3 版测试包，`PP=0`，贪心，每次生成 256 个 token，每项 3 次。
+
+| 配置 | 英文散文 tok/s | 中文 tok/s | 代码 tok/s |
+|---|---|---|---|
+| 原配置（DFlash + MTP，MTP 每轮猜 5 个） | 10.1 | 9.7 | 40.1 |
+| 只用 DFlash，每轮验证 8 行（`HY_FORCE=df DF_ROWS=8`） | 10.3 | 8.9 | 32.5 |
+| MTP 每轮猜 2 个（`HY_MTP_K=2`） | 10.2 | 9.8 | 40.2 |
+| MTP 每轮猜 1 个（`HY_MTP_K=1`） | 8.9 | 8.9 | 40.0 |
+| 不带草稿（`--plain`） | 6.1 | 6.1 | 6.1（16K 填充后也是 6.0） |
+
+服务日志里每轮的耗时（散文，上下文约 290）：**每轮约 190 ms，其中验证约 162 ms，草稿约 22 ms**。验证 16 行约 168 ms，和 8 行差不多。
+
+结论：
+
+- **瓶颈是目标模型在 M4 ANE 上调一次就要约 165 ms**（M6 上约 45–50 ms）。不带草稿时出字就是 1 / 0.165 ≈ 6 tok/s。
+- 少猜草稿最多省下草稿那约 22 ms，接受的 token 还会变少，所以散文和中文都没变快。调草稿配置解决不了，**要把单次调用变快**。
+- 散文和中文每轮只接受约 1.8–1.9 个 token，所以只有约 10 tok/s。代码每轮接受约 7.8 个，所以有约 40 tok/s。
+
+想请 M6 会话看的方向（这台机器可以帮着测）：
+
+1. 按层包测单次调用时间，看是 8 个包都慢，还是某几个（比如第 8–15 层的 INT8，或者按块矩阵乘的 Hadamard）特别慢；
+2. 短上下文现在走的也是 8K 入口，加一个 2K/4K 入口能不能让单次调用变快；
+3. 对低接受率的文本，M4 上是否改走 GPU（GPU 不带草稿约 19 tok/s）。
+
+原始数据在 `~/q9-work/logs/m4v3_sweep.txt`、`m4v3_{plain_server,df8,mtpk2,mtpk1,base}.log`。
+
 ## 附：脚本（都在 `notes/m4-scripts/`）
 
 环境变量：`FORGE_DIR`（anemll-forge 目录，默认 `~/forge-9b`）；`Q9_SCRATCH`（`bisect.sh`、`cone.py`、`fresh_load.sh` 要求 `ane_load.py` 和截断出的包放在这里，默认 `~/q9-work/scratch`）。

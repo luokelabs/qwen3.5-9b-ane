@@ -1,0 +1,236 @@
+From eea23127d1e78043ad9334fb6a79e5c3e30ca549 Mon Sep 17 00:00:00 2001
+From: johnz1019 <johnz1019@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 15:32:41 +0800
+Subject: [PATCH] q9: M4 (H16) export options GDN_CM and QCONV_SCALE
+
+GDN_CM=1 keeps the DeltaNet conv rows channel-major, (1, cdim, 1, P+3): the
+history rows come from conv_rows @ conv_sel^T, are concatenated with qkv on
+axis 3 and go through a depthwise conv2d. No 2-D (cdim, T) reshape or
+transpose, which the M4 ANE compiler rejects. Bit-exact against the default
+layout on CPU (coreai/cm_test.py). The manifest records GDN_CM and the
+runtime allocates the conv state shape from it.
+
+QCONV_SCALE=dw writes the per-channel scale after a LUT conv as a depthwise
+1x1 conv instead of a broadcast mul (also rejected on M4). Same speed on M6.
+
+Both default off; existing builds are unchanged.
+---
+ coreai/cm_test.py              | 49 +++++++++++++++++++++++++++
+ coreai/qwen38_coreai_build.py  | 62 ++++++++++++++++++++++++++++------
+ scripts/qwen38_coreai_model.py | 10 ++++--
+ 3 files changed, 109 insertions(+), 12 deletions(-)
+ create mode 100644 coreai/cm_test.py
+
+diff --git a/coreai/cm_test.py b/coreai/cm_test.py
+new file mode 100644
+index 0000000..9ed6812
+--- /dev/null
++++ b/coreai/cm_test.py
+@@ -0,0 +1,49 @@
++"""GDN_CM vs the row-major layout on one real DeltaNet layer (fp16, CPU): verifies with partial acceptance and a
++prefill, same inputs; the conv state is converted between layouts only at the start. Run from forge-9b-m4/coreai."""
++import sys
++import numpy as np, torch
++sys.argv = sys.argv[:1]
++import qwen38_coreai_build as B
++torch.manual_seed(0)
++ck = B.M.Checkpoint()
++L = 4
++W = B.layer_arrays(ck, L)
++g = B.LayerW(W, L).eval().half().mix
++nv, dk, dv, cdim, P = B.nv, B.dk, B.dv, B.cdim, B.P
++f = torch.float16
++H = (torch.randn(1, B.hid, 1, 256) * 0.5).half()
++
++
++def run(cm, plan, tp=64):
++    B.GDN_CM = cm
++    conv = torch.zeros(1, cdim, 1, P + 3, dtype=f) if cm else torch.zeros(P + 3, cdim, dtype=f)
++    rec, pend = torch.zeros(nv, dk, dv, dtype=f), torch.zeros(nv, 3 * P + 1, dv, dtype=f)
++    pos, k_prev, ys, convs = 0, 0, [], []
++    for T, k in plan:
++        h = H[..., pos:pos + T]
++        sel = torch.zeros(3, P + 3, dtype=f); sel[torch.arange(3), k_prev + torch.arange(3)] = 1
++        commit = torch.zeros(1, P, 1, dtype=f); commit[0, :k_prev] = 1
++        last = torch.zeros(1, P, 1, dtype=f)
++        if k_prev:
++            last[0, k_prev - 1] = 1
++        with torch.no_grad():
++            if T == tp:  # prefill, k valid rows
++                so = torch.zeros(3, T + 3, dtype=f); so[torch.arange(3), k + torch.arange(3)] = 1
++                valid = torch.zeros(1, T, 1, dtype=f); valid[0, :k] = 1
++                y, rows, s1, pend_out = g.prefill(h, conv, sel, so, rec, pend, commit, last, valid, T)
++                kn = 0
++            else:
++                y, rows, s1, pend_out = g.verify(h, conv, sel, rec, pend, commit, last, T)
++                kn = k
++        ys.append(y[..., :k].float())
++        convs.append((rows[0, :, 0, :].T if cm else rows).float())
++        conv, rec, pend, pos, k_prev = rows, s1, pend_out, pos + k, kn
++    return ys, convs
++
++
++plan = [(64, 50), (8, 3), (16, 16), (16, 7), (8, 8), (16, 2), (64, 64), (16, 11), (8, 1)]
++a, ca = run(False, plan)
++b, cb = run(True, plan)
++dy = max(float((x - y).abs().max()) for x, y in zip(a, b)); ry = max(float(x.abs().max()) for x in a)
++dc = max(float((x - y).abs().max()) for x, y in zip(ca, cb))
++print(f"P={P} layer {L}: max |y diff| {dy:.3g} (|y| max {ry:.3g}); max conv-state diff {dc:.3g}")
+diff --git a/coreai/qwen38_coreai_build.py b/coreai/qwen38_coreai_build.py
+index ebd189d..153a73f 100644
+--- a/coreai/qwen38_coreai_build.py
++++ b/coreai/qwen38_coreai_build.py
+@@ -261,7 +261,8 @@ class QConv(nn.Module):
+             y = F.conv2d(x, torch.ops.coreai.constexpr_blockwise_shift_scale(self.w8, self.w8_scale, None, None, torch.int8))
+         else:
+             y = self.conv(x)
+-        y = y if self.scale is None else y * self.scale
++        if self.scale is not None:  # QCONV_SCALE=dw: the per-channel scale as a depthwise 1x1 conv (no broadcast mul)
++            y = F.conv2d(y, self.scale.view(-1, 1, 1, 1), groups=self.scale.shape[1]) if QCONV_SCALE == "dw" else y * self.scale
+         return y if self.lr_a is None else y + self.lr_a(self.lr_b(x))
+ 
+ 
+@@ -349,6 +350,11 @@ MLP_DS = float(os.environ.get("MLP_DS", "1"))
+ #   triangular solve as one matmul with a Neumann-product inverse (tri_solve), the causal conv1d as one native
+ #   depthwise conv, and one state matmul per prefill sub-chunk instead of two. GDN_FAST=0: the release graph.
+ GDN_FAST = os.environ.get("GDN_FAST", "1") == "1"
++# GDN_CM=1 (q9 M4 patch): the DeltaNet conv rows stay channel-major, state conv<j> (1, cdim, 1, P + 3): no 2-D (cdim, T)
++#   reshape / transpose of the in_proj output (the M4 / H16 ANE compiler rejects it). Same values; the runtime reads the
++#   layout from the manifest numerics.
++GDN_CM = os.environ.get("GDN_CM", "0") == "1"
++QCONV_SCALE = os.environ.get("QCONV_SCALE", "mul")  # mul | dw (M4: depthwise conv instead of a broadcast mul)
+ # INT8 export weights (full-attention k / v projections) stay compile-time INT8 constants with their per-channel
+ # scales; QCONV_INT8=0 expands them to dense FP16 as builds before 4 October 2026 did (byte-for-byte reproduction)
+ QCONV_INT8 = os.environ.get("QCONV_INT8", "1") == "1"
+@@ -449,6 +455,28 @@ class GDNW(nn.Module):
+         vh = vh * GDN_SV if GDN_SV != 1 else vh    # q . S out of fp16 subnormals (see GDN_SQ / GDN_SV)
+         return l2n(heads(qq), dk ** -0.5 * GDN_SQ), l2n(heads(kk), 1.0), vh
+ 
++    def cm_in(self, h, conv_rows, conv_sel, T: int):
++        """GDN_CM: in_proj + causal conv1d with the rows channel-major throughout. conv_rows (1, cdim, 1, P + 3); the
++        3 history rows are picked by conv_sel (3, P + 3) as a matmul on the last axis. Returns z, b, a, the conv rows
++        (1, cdim, 1, T + 3) and the q / k / v heads (as qkv_heads)."""
++        rmix = getattr(self, "rmix", None)
++        hq = rmix(h) if rmix is not None else h
++        qkv = self.qkv(hq)                                                                  # (1, cdim, 1, T)
++        z = self.z(hq).reshape(nv, dv, T).permute(0, 2, 1)
++        b, a = self.b(h).reshape(nv, T, 1), self.a(h).reshape(nv, T, 1)
++        rows = torch.cat([conv_rows @ conv_sel.transpose(0, 1), qkv], 3)                    # (1, cdim, 1, T + 3)
++        conv = silu(F.conv2d(rows, self.cw.transpose(0, 1).reshape(cdim, 1, 1, 4), groups=cdim))  # (1, cdim, 1, T)
++
++        def heads(t):  # (1, nk * dk, 1, T) -> (nv, T, dk)
++            t = t.reshape(nk, dk, T).permute(0, 2, 1)
++            return t.reshape(nk, 1, T, dk).repeat(1, nv // nk, 1, 1).reshape(nv, T, dk)
++
++        def l2n(t, s):
++            return t * torch.rsqrt((t * t).sum(-1, keepdim=True) + 1e-6) * s
++        vh = conv[:, 2 * kd:].reshape(nv, dv, T).permute(0, 2, 1)
++        vh = vh * GDN_SV if GDN_SV != 1 else vh
++        return (z, b, a, rows, l2n(heads(conv[:, :kd]), dk ** -0.5 * GDN_SQ), l2n(heads(conv[:, kd:2 * kd]), 1.0), vh)
++
+     def commit_pending(self, rec, pend, commit, commit_last):
+         kp, up, wkp = pend[:, 0:P, 0:dk], pend[:, P:2 * P, 0:dv], pend[:, 2 * P:3 * P, 0:dk]
+         cum_p = pend[:, 3 * P:3 * P + 1, 0:P].reshape(nv, P, 1)
+@@ -467,9 +495,12 @@ class GDNW(nn.Module):
+ 
+     def verify(self, h, conv_rows, conv_sel, rec, pend, commit, commit_last, T: int):
+         """T = P rows, lazy commit: returns (y, conv rows (T + 3), committed state S', this call's pending rows)."""
+-        qkv, z, b, a = self.proj(h, T)
+-        rows = torch.cat([conv_sel @ conv_rows, qkv.transpose(0, 1)], 0)                  # (T + 3, cdim)
+-        qh, kh, vh = self.qkv_heads(rows, T)
++        if GDN_CM:
++            z, b, a, rows, qh, kh, vh = self.cm_in(h, conv_rows, conv_sel, T)
++        else:
++            qkv, z, b, a = self.proj(h, T)
++            rows = torch.cat([conv_sel @ conv_rows, qkv.transpose(0, 1)], 0)              # (T + 3, cdim)
++            qh, kh, vh = self.qkv_heads(rows, T)
+         beta, g = torch.sigmoid(b), softplus(a + self.dt) * self.neg_a
+         s1 = self.commit_pending(rec, pend, commit, commit_last)
+         l_inc, l_str = tri(T, False), tri(T, True)
+@@ -487,15 +518,21 @@ class GDNW(nn.Module):
+             pend_out = torch.cat([kh, u, wk, crow], 1)
+         vn = u - wk @ s1
+         o = (qh * torch.exp(cum)) @ s1 + ((qh @ kh.transpose(1, 2)) * pair) @ vn
+-        rows_out = rows if T == P else torch.cat([rows, torch.zeros(P - T, cdim, dtype=rows.dtype)], 0)
++        if GDN_CM:
++            rows_out = rows if T == P else torch.cat([rows, torch.zeros(1, cdim, 1, P - T, dtype=rows.dtype)], 3)
++        else:
++            rows_out = rows if T == P else torch.cat([rows, torch.zeros(P - T, cdim, dtype=rows.dtype)], 0)
+         return self.finish(o, z, T), rows_out, s1, pend_out
+ 
+     def prefill(self, h, conv_rows, conv_sel, conv_sel_out, rec, pend, commit, commit_last, valid, T: int):
+         """T > P rows, all committed (padding rows: valid = 0 -> no state change). Returns (y, conv rows in the P-row
+         layout (the 3 rows ending at the last valid token, then zeros), state, zero pending rows)."""
+-        qkv, z, b, a = self.proj(h, T)
+-        rows = torch.cat([conv_sel @ conv_rows, qkv.transpose(0, 1)], 0)                  # (T + 3, cdim)
+-        qh, kh, vh = self.qkv_heads(rows, T)
++        if GDN_CM:
++            z, b, a, rows, qh, kh, vh = self.cm_in(h, conv_rows, conv_sel, T)
++        else:
++            qkv, z, b, a = self.proj(h, T)
++            rows = torch.cat([conv_sel @ conv_rows, qkv.transpose(0, 1)], 0)              # (T + 3, cdim)
++            qh, kh, vh = self.qkv_heads(rows, T)
+         v1 = valid.reshape(1, T, 1)
+         beta, g = torch.sigmoid(b) * v1, softplus(a + self.dt) * self.neg_a * v1
+         s = self.commit_pending(rec, pend, commit, commit_last)
+@@ -523,7 +560,10 @@ class GDNW(nn.Module):
+                 vn = u[:, bi] - wk[:, bi] @ s
+                 outs.append(qd[:, bi] @ s + intra[:, bi] @ vn)
+             s = s * torch.exp(total[:, bi]) + kdc[:, bi].transpose(1, 2) @ vn
+-        conv_out = torch.cat([conv_sel_out @ rows, torch.zeros(P, cdim, dtype=rows.dtype)], 0)  # (P + 3, cdim)
++        if GDN_CM:  # (1, cdim, 1, P + 3): the 3 rows ending at the last valid token, then zeros
++            conv_out = torch.cat([rows @ conv_sel_out.transpose(0, 1), torch.zeros(1, cdim, 1, P, dtype=rows.dtype)], 3)
++        else:
++            conv_out = torch.cat([conv_sel_out @ rows, torch.zeros(P, cdim, dtype=rows.dtype)], 0)  # (P + 3, cdim)
+         return self.finish(torch.cat(outs, 1), z, T), conv_out, s, pend * 0
+ 
+ 
+@@ -900,7 +940,8 @@ class Entry(nn.Module):
+         if self.prefill:
+             ex += [torch.zeros(3, T + 3, dtype=f), torch.ones(1, T, 1, dtype=f)]
+         for _ in self.gdn_j:
+-            ex += [torch.zeros(P + 3, cdim, dtype=f), torch.zeros(nv, dk, dv, dtype=f), torch.zeros(nv, 3 * P + 1, dv, dtype=f)]
++            ex += [torch.zeros(*((1, cdim, 1, P + 3) if GDN_CM else (P + 3, cdim)), dtype=f),
++                   torch.zeros(nv, dk, dv, dtype=f), torch.zeros(nv, 3 * P + 1, dv, dtype=f)]
+         int8 = {"k": self.cache_k8, "v": self.cache_v8}
+         for _ in self.att_j:
+             for s in KV_INPUTS[self.kv_mode]:
+@@ -1081,6 +1122,7 @@ def build_chunk(ck, layers: list[int], ctxs: list[int], pctxs: list[int], name:
+             "gdn_j": e0.gdn_j, "att_j": e0.att_j, "taps": e0.taps, "mb": round(mb),
+             "numerics": {"SILU": SILU, "MLP_SILU": MLP_SILU, "GDN_SQ": GDN_SQ, "GDN_SV": GDN_SV,   # fp16 fixes built in
+                          "MLP_DS_TABLE": os.environ.get("MLP_DS_TABLE"), "MLP_DS": MLP_DS, "GDN_FAST": GDN_FAST,
++                         **({"GDN_CM": True} if GDN_CM else {}), **({"QCONV_SCALE": QCONV_SCALE} if QCONV_SCALE != "mul" else {}),
+                          "ATT_BLOCK": ATT_BLOCK, "ATT_BLOCK_PREFILL": ATT_BLOCK_PREFILL,
+                          **({"ATT_BLOCK_LONG": ATT_BLOCK_LONG, "ATT_LONG_FROM": ATT_LONG_FROM}
+                             if ATT_BLOCK_LONG != ATT_BLOCK else {}),
+diff --git a/scripts/qwen38_coreai_model.py b/scripts/qwen38_coreai_model.py
+index 06eb7e9..f1126d6 100644
+--- a/scripts/qwen38_coreai_model.py
++++ b/scripts/qwen38_coreai_model.py
+@@ -304,7 +304,10 @@ class CoreAIQwen:
+         self.nkv, self.hd, hid = c["num_key_value_heads"], c["head_dim"], c["hidden_size"]
+         nv, dk, dv = (c[k] for k in ("linear_num_value_heads", "linear_key_head_dim", "linear_value_head_dim"))
+         self.cdim = 2 * c["linear_num_key_heads"] * dk + nv * dv
+-        self.gshapes = {"conv": (self.P + 3, self.cdim), "rec": (nv, dk, dv), "pend": (nv, 3 * self.P + 1, dv)}
++        # GDN_CM builds (q9 M4 patch) keep the conv rows channel-major: (1, cdim, 1, P + 3)
++        self.gdn_cm = any((ch.get("numerics") or {}).get("GDN_CM") for ch in man.get("chunks", []))
++        self.gshapes = {"conv": (1, self.cdim, 1, self.P + 3) if self.gdn_cm else (self.P + 3, self.cdim),
++                        "rec": (nv, dk, dv), "pend": (nv, 3 * self.P + 1, dv)}
+         self.loop = asyncio.new_event_loop()
+         run = self.loop.run_until_complete
+         self.chunks = []
+@@ -654,7 +657,10 @@ class CoreAIQwenBridge(CoreAIQwen):
+         self.nkv, self.hd, hid = c["num_key_value_heads"], c["head_dim"], c["hidden_size"]
+         nv, dk, dv = (c[k] for k in ("linear_num_value_heads", "linear_key_head_dim", "linear_value_head_dim"))
+         self.cdim = 2 * c["linear_num_key_heads"] * dk + nv * dv
+-        self.gshapes = {"conv": (self.P + 3, self.cdim), "rec": (nv, dk, dv), "pend": (nv, 3 * self.P + 1, dv)}
++        # GDN_CM builds (q9 M4 patch) keep the conv rows channel-major: (1, cdim, 1, P + 3)
++        self.gdn_cm = any((ch.get("numerics") or {}).get("GDN_CM") for ch in man.get("chunks", []))
++        self.gshapes = {"conv": (1, self.cdim, 1, self.P + 3) if self.gdn_cm else (self.P + 3, self.cdim),
++                        "rec": (nv, dk, dv), "pend": (nv, 3 * self.P + 1, dv)}
+         self.chunks = []
+         t_all = time.time()
+         self.compile_guide = G.target_guide(man, root, log=self.log, extra=extra_packages,
+-- 
+2.54.0 (Apple Git-157)
+

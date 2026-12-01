@@ -39,6 +39,21 @@ def text_args(hf: Path):
     return Q.TextModelArgs.from_dict(c.get("text_config", c))
 
 
+
+def conv3_get(buf):
+    """The 3 DeltaNet conv history rows (3, cdim) of an ANE conv state: (P + 3, cdim), or channel-major
+    (1, cdim, 1, P + 3) in GDN_CM builds (M4)."""
+    return np.ascontiguousarray(buf[0, :, 0, :3].T) if buf.ndim == 4 else np.array(buf[:3])
+
+
+def conv3_set(buf, rows):
+    """Write the 3 conv history rows (3, cdim) into an ANE conv state (either layout), zeros after them."""
+    buf[:] = 0
+    if buf.ndim == 4:
+        buf[0, :, 0, :3] = rows.T
+    else:
+        buf[:3] = rows
+
 class GPUHalf:
     """Layers S..31 as mlx-lm DecoderLayers in fp16 (the ANE's activation precision). Call only from one thread."""
 
@@ -163,7 +178,7 @@ class PP:
             for j in range(4):
                 if j in ch["gdn_j"]:
                     cw = ch["curw"]
-                    out.append(("gdn", np.array(cw[f"conv{j}"][:3]), np.array(cw[f"rec{j}"])))
+                    out.append(("gdn", conv3_get(cw[f"conv{j}"]), np.array(cw[f"rec{j}"])))
                 else:
                     kv = m.kv[ci]
                     k = kv[f"k{j}"][1]
@@ -183,7 +198,7 @@ class PP:
                 s = next(it)
                 if s is None:
                     continue
-                conv = np.zeros_like(ch["curw"][f"conv{j}"]); conv[:3] = s[0]
+                conv = np.zeros_like(ch["curw"][f"conv{j}"]); conv3_set(conv, s[0])
                 d[f"conv{j}"], d[f"rec{j}"] = conv, s[1].copy()
                 d[f"pend{j}"] = np.zeros_like(ch["curw"][f"pend{j}"])
             res.append(d)
@@ -294,7 +309,7 @@ class PP:
                 s, k = next(it_s), next(it_k)
                 if s is not None:
                     cw = ch["curw"]
-                    cw[f"conv{j}"][:] = 0; cw[f"conv{j}"][:3] = s[0]
+                    conv3_set(cw[f"conv{j}"], s[0])
                     cw[f"rec{j}"][:] = s[1]
                     cw[f"pend{j}"][:] = 0
                 else:

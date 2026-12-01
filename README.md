@@ -50,7 +50,8 @@ the method, the quality checks (IFEval, HumanEval+, blind Chinese writing), the 
 ## Requirements
 
 - Apple Silicon Mac with the Core AI runtime (macOS 27). Measured on an M6 Mac mini, macOS 27.0.1. Other chips are
-  untested.
+  untested. The M4 ANE compiler rejects parts of this graph; `build/q9_build_m4.sh` writes the same weights in a form
+  meant for M4 (same speed on M6). It is not yet confirmed to compile on an M4.
 - ~60 GB free disk for checkpoints, exports, builds and the GPU copy used by pipelined prefill. Measured with 32 GB RAM.
 - Python environments:
   - anemll-forge's venv (torch, coremltools, Core AI bridge). This is `FORGE_PY`.

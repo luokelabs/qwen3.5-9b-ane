@@ -108,7 +108,10 @@ else:
            "think": ({"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0,
                       "thinking_budget": 0, "chat_template_kwargs": {"enable_thinking": True}}, 1024, 20)}[task]
     extra, mt, np_ = cfg
-    meta = sorted(json.load(open(WORK / "ft/train.meta.json")), key=lambda m: m["i"])[-40:][:np_]
+    # the 40 zh hold-out prompts (last 40 of ft/train.meta.json by i) ship as eval/zh_holdout40.json
+    hold = Path(__file__).resolve().parent / "zh_holdout40.json"
+    meta = (json.load(open(hold)) if hold.exists() else
+            sorted(json.load(open(WORK / "ft/train.meta.json")), key=lambda m: m["i"])[-40:])[:np_]
     pw = M.Power(1000); time.sleep(3)
     chat([{"role": "user", "content": "你好"}], 16, GREEDY)
     time.sleep(2); t = time.time(); time.sleep(20); idle = pw.window(t, time.time())

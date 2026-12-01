@@ -61,6 +61,8 @@ def layer_arrays(_ck, i: int) -> dict:
             arrs[f"{i}/{k}/int8"], arrs[f"{i}/{k}/scale"] = int8(t[k])
         else:
             arrs[f"{i}/{k}/lut"], arrs[f"{i}/{k}/idx"], arrs[f"{i}/{k}/scale"] = lut4(t[k])
+    if os.environ.get("PROBE_ROT", "0") == "1" and "mlp.gate_proj.weight" in t:  # the export's online MLP rotations
+        arrs[f"{i}/mlp.rotation"] = np.array([1000 + i, 2000 + i], np.int64)
     return arrs
 
 
@@ -85,7 +87,7 @@ def main():
         for r in ([int(x) for x in a.rows.split(",")] if a.rows else [B.P]):
             e = B.Entry(mods, ctx, r, kv_cache_dtype="v8")
             entries.append((f"{'p' if r > B.P else 'v'}{r}_{ctx // 1024}k", e, e.input_names(), e.output_names()))
-    flags = {k: getattr(B, k) for k in ("P", "M4_FOLD_SCALE", "M4_GDN4D", "M4_QKV_SPLIT", "ATT_INT8MM")}
+    flags = {k: getattr(B, k, None) for k in ("P", "GDN_CM", "QCONV_SCALE", "ATT_INT8MM")}
     print(f"probe layers {layers} ({[m.kind[0] for m in mods]}) {[x[0] for x in entries]} {flags} "
           f"kv_int8={KV_INT8} int8_mats={INT8_MATS}", flush=True)
     B.save_program(entries, Path(a.out))

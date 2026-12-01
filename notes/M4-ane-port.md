@@ -85,6 +85,40 @@
 
 所以速度没测（层包都在 GPU 上），DFlash 也还没试。请重新导出一份带 `GDN_CM=1` 的层包。
 
+### M4 测试包第 2 版（`04bc9cf4`）
+
+`GDN_CM: true`、`QCONV_SCALE: dw`、`ATT_INT8MM: s8,s8b` 都核实了。编译 35 分钟（L08-11、L12-15 各约 10 分钟，其他约 2.5 分钟）：
+
+| 包 | 结果 |
+|---|---|
+| 8 个层包 | 全部编不过，每个 ANE 0 / GPU 30 |
+| `head_T8` | ANE 2 / GPU 0 |
+
+L16-19 `v8_8k` 的二分指到第 17 层 `in_proj_qkv` 后面的 depthwise 缩放 conv，但这个位置是误导：同样的算子在第 16 层能编过。
+
+**真正的原因：MLP 的在线块状 Hadamard 旋转**（`Hadamard` 类，`groups = n // 1024` 的分组 1×1 conv）。用替身权重探针（L16-19，`s8,s8b`）逐项对照：
+
+| 探针 | 旋转 | 结果 |
+|---|---|---|
+| `GDN_CM` / `QCONV_SCALE=dw` 各种组合（4 组） | 无 | 都编过，ANE 1 / GPU 0 |
+| `GDN_CM=1 QCONV_SCALE=dw` | rin + rmid | 编不过 |
+| 同上 | 只有 rin，或只有 rmid | 都编不过 |
+| 旧写法（2 维 GDN、乘法缩放） | rin + rmid | 编不过 |
+| **单层 L16** | 只有 rin | **编不过** |
+| 单层 L16，旋转改成按块 batch matmul（`HAD_BMM=1`） | 只有 rin | 编过 |
+| **L16-19 全部 6 个入口，8K+16K，`GDN_CM=1 QCONV_SCALE=dw HAD_BMM=1`** | rin + rmid | **ANE 6 / GPU 0，全部编过** |
+
+所以 H16 编不过的是**分组 1×1 conv**（每组 1024 通道），和 GDN 写法、缩放写法、注意力（去掉 FP8 后）无关。改法：把旋转写成按块矩阵乘，数学上完全等价：
+
+```python
+w = self.conv.weight.view(G, B, B)                       # G = n // 1024 块，B = 1024
+return torch.matmul(w, x.reshape(G, B, T)).reshape(1, n, 1, T)
+```
+
+补丁在 `m4-scripts/forge_had_bmm.patch`（环境变量 `HAD_BMM=1`，打在 `anemll-forge-m4-gdn-cm.diff` 之后）。探针用 `PROBE_ROT=1` 加旋转（`m4_probe.py`）。
+
+**请 M6 那边**：用 `HAD_BMM=1`（或直接改成矩阵乘）重新导出 8 个层包，其他开关保持第 2 版。第 8–15 层的 INT8 这次没单独测；如果加了旋转改法后 L08-11 / L12-15 还编不过，再试 `M4_LUT8=1`。
+
 ## 附：脚本（都在 `notes/m4-scripts/`）
 
 环境变量：`FORGE_DIR`（anemll-forge 目录，默认 `~/forge-9b`）；`Q9_SCRATCH`（`bisect.sh`、`cone.py`、`fresh_load.sh` 要求 `ane_load.py` 和截断出的包放在这里，默认 `~/q9-work/scratch`）。

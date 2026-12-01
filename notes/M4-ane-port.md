@@ -1,0 +1,75 @@
+# Qwen3.5-9B ANE 版在 M4 上跑不起来：问题说明（给同事）
+
+2026-12-01 凌晨在 M4 Mac mini 上试的。结论：**发布的包在 M4 的 ANE 上，8 个层包全部编译失败**，Core AI 会悄悄把它们退到 GPU。只有输出头（`head_T8`）和 MTP 草稿模型能在 ANE 上编过。所以 M4 的 ANE 速度还没有测出来。
+
+## 环境
+
+| 项 | 值 |
+|---|---|
+| 机器 | Mac16,10（M4，24 GB），ANE `h16g`，16 核，`BondedModeSupported=0`（不支持 bonded 编译模式） |
+| 系统 | macOS 27.2.1（26B131），Xcode 27.2，Swift 6.4.2 |
+| 代码 | qwen3.5-9b-ane `c6a27d4`；anemll-forge `703131e`，打了 `patches/anemll-forge/` 里的三个补丁；coreai-core 1.0.0b3 |
+| 权重 | `luokelabs/Qwen3.5-9B-ane-16k-research`（11-30 的发布版） |
+
+## 依次碰到的问题
+
+| # | 问题 | 我做了什么 | 结果 |
+|---|---|---|---|
+| 1 | anemll-forge 不让 M5 以前的芯片运行（`scripts/ane_compile_mode.py`） | 加了一个实验开关 `COREAI_ALLOW_PRE_M5=1`，放行后用模式 0（补丁：`m4-scripts/forge_allow_pre_m5.patch`） | 能开始编译。`MPSGRAPH_ANE_BONDED_COMPILE_MODE` 设成 0、1、2 都试了，结果一样 |
+| 2 | 注意力里有 FP8（`ATT_INT8MM=s8,s8b,sm8,pvf8`）。每个层包里有 60 对 `coreai.quantize → f8E4M3FN → coreai.dequantize` | 用 `strip_fp8.py` 把这些成对的算子删掉，直接用 FP16 值（和你们给 M5 的做法一样） | 还是编不过 |
+| 3 | 第 8–15 层的大矩阵是 INT8 按通道量化（`blockwise_shift_scale`，si8）。L08–11、L12–15 两个包都退到了 GPU：编译缓存 9.7 GB，其他包约 0.5 GB | 用 `int8_to_lut8.py` 改成数值完全相同的每行 LUT8 | 还是编不过，原因是下面第 4 条 |
+| 4 | **真正的卡点**：连纯 LUT4 的 L04–07（没有 INT8）也编不过。单拿 `v8_8k` 一个函数，去掉 FP8 和 INT8 激活量化后仍然失败。报错只有一句：`Compiler internal error: Error: MLIR MPS to ANEC conversion failed (default/nonbonded phase)` | 用截断计算图的办法逐个算子定位（`trunc.py` + `cone.py`，每次测试前清掉该包的编译缓存） | 见下 |
+
+## 第 4 条的定位结果（L04–07，`v8_8k`）
+
+只看从某个算子往上的那部分计算图，判断它能不能编过：
+
+1. 第一个编不过的是 `%452 = broadcasting_mul(%451, %139)`，也就是 `conv2d(x 1x4096x1x8, LUT4 权重 8192x4096)` 的输出乘以每通道缩放 `1x8192x1x1`。这个 conv 单独测时不报错。
+2. 用 `fold_scale.py` 把每通道缩放并进每行 LUT，这个包里有 23 处，删掉了乘法。之后第一个编不过的变成同一个 conv 输出后面的 `reshape → tensor<8192x8>`，也就是 GDN 的 in_proj 输出接 conv1d 那一段：reshape 成 2 维、slice、transpose 成 `[8,8192]`、和 `conv_sel` 的结果 concat。
+3. 对照：
+   - MTP 包里也有同尺寸的 `8192x4096` LUT4 conv，在 M4 的 ANE 上编译不报错；输出头（`31040x4096`）也不报错。
+   - 所以大矩阵 LUT4 卷积本身没问题，问题在**层包里 conv 输出之后接的 DeltaNet 那段形状变换**：2 维的 `[8192,8]` / `[8,8192]`，以及它前面接的每通道缩放乘法。
+   - H16 的编译器转不过去，H18 能。
+4. 注意：「不报错」只说明 ANE 编译器没失败，不能 100% 证明运行时就在 ANE 上。我们判断有没有退到 GPU，是看编译错误和缓存大小。
+
+## 想请你们帮的
+
+1. **M4（H16）以前有没有人试过？** 有没有已知的 H16 限制清单，比如张量维数、单维大小上限、哪些形状变换不支持？
+2. **能不能导出一份 M4 版的包？** 类似 `ATT_INT8MM_M5` 的做法：
+   - 不用 FP8（`ATT_INT8MM=s8,s8b`，或者干脆不量化激活）；
+   - 第 8–15 层不用 INT8 按通道量化，改成 LUT，或者先全 LUT4 也行；
+   - GDN in_proj 后面那段保持 4 维（`1xCx1xT`），不要 reshape 成 2 维 `[C,T]` 再 transpose；
+   - 每通道缩放并进 LUT，或者放到 conv 前面。
+3. 或者把 **GPTQ 导出** `q9_lut4_gptq_aw_asym_mix128_i8l8_15b` 发给我们，我们在这边用 `build/q9_build_v16.sh` 换参数重建。GPTQ 峰值约 38 GB，这台 24 GB 的机器自己做不了。
+4. 导出器里哪些开关会改 GDN 那段的形状写法？比如 `GDN_FAST=0`、`V3_*`、`GDN_P`。我们可以挨个试。
+5. ~~`eval/bounds_bench.py` 的中文 40 题缺题目文件~~：`1a3fd62` 已补上 `eval/zh_holdout40.json`，M4 GPU 的中文、采样、思考三项可以补测，还没测。
+
+## 附：脚本（都在 `notes/m4-scripts/`）
+
+环境变量：`FORGE_DIR`（anemll-forge 目录，默认 `~/forge-9b`）；`Q9_SCRATCH`（`bisect.sh`、`cone.py`、`fresh_load.sh` 要求 `ane_load.py` 和截断出的包放在这里，默认 `~/q9-work/scratch`）。
+
+| 文件 | 用途 |
+|---|---|
+| `forge_allow_pre_m5.patch` | anemll-forge：加 `COREAI_ALLOW_PRE_M5=1` |
+| `strip_fp8.py` / `strip_q8.py` | 删掉 FP8（或 FP8 加 INT8 激活）的量化、反量化成对算子 |
+| `int8_to_lut8.py` | 大 INT8 按通道权重改成等价的每行 LUT8 |
+| `fold_scale.py` | 把 LUT conv 之后的每通道缩放并进每行 LUT |
+| `trunc.py` / `bisect.sh` / `cone.py` | 截断计算图，二分、沿输入往上追，找第一个编不过的算子 |
+| `ane_load.py` / `fresh_load.sh` | 用 `compute="ane"` 加载一个包，`fresh_load.sh` 会先清掉它的编译缓存 |
+| `ophist.py` | 按函数统计算子数量 |
+
+## M4 GPU 对照实测（12-01 00:11–00:52）
+
+脚本和 M6 那次一样：`speed_bench_any.py`、`m6_compare_bench.py`，贪心解码，关思考，每次生成 256 个 token。GPU 模型用的是 luoke-core 的 `Qwen3.5-9B-4bit`。
+
+**注意**：测的时候 Spotlight 在建索引，整机负载约 10，所以数字可能偏低。每 token 能耗是用 mactop 测的整机功率（含待机）除以出字速度。
+
+| 场景 | M4 GPU + DFlash | M4 GPU 不带草稿 | M6 GPU + DFlash | M6 GPU 不带草稿 |
+|---|---|---|---|---|
+| 8K 出字 tok/s（每 token 能耗） | 38.4（约 0.93 J） | 17.2（约 1.9 J） | 66.6（0.636 J） | 29.5（0.794 J） |
+| 16K 出字 tok/s（每 token 能耗） | 35.1（约 1.08 J） | 17.6（约 1.9 J） | 56.3（0.692 J） | 27.9（0.857 J） |
+| 冷启动读入 8K / 16K tok/s | 225 / 209 | 223 / 208 | 1130 / 1050 | 1027 / 996 |
+| 短提示：代码 / JSON tok/s | 58.8 / 61.1 | 18.7 / 19.2 | 95.5 / 103 | 约 32 |
+| 短提示：英文散文 / 中文 tok/s | 25.4 / 20.3 | 19.3 / 19.3 | 46.3 / 36.1 | 约 32 |
+
+原始结果在 `~/q9-work/results/m4_gpu_{plain,dflash}_{speed,power}.json`。

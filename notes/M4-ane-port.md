@@ -119,6 +119,39 @@ return torch.matmul(w, x.reshape(G, B, T)).reshape(1, n, 1, T)
 
 **请 M6 那边**：用 `HAD_BMM=1`（或直接改成矩阵乘）重新导出 8 个层包，其他开关保持第 2 版。第 8–15 层的 INT8 这次没单独测；如果加了旋转改法后 L08-11 / L12-15 还编不过，再试 `M4_LUT8=1`。
 
+### M4 测试包第 3 版（`871c2ba7`，加了 `HAD_BMM`）：能在 ANE 上跑了
+
+forge 先 checkout 两个文件，再打包里的 `anemll-forge-m4-gdn-cm.diff`。编译前清掉了第 2 版这 9 个包的旧缓存。用 `COREAI_ALLOW_PRE_M5=1 forge.py compile` 编完 9 个包共 45m56s，每个层包 5m35s–6m06s。
+
+**编译结果：8 个层包都在 ANE 上**，第 8–15 层的 INT8 也编过了，不需要 `M4_LUT8=1`。
+
+| 包 | ANE 区段 / GPU 区段 |
+|---|---|
+| `chunk_L00-03` … `chunk_L28-31`（8 个） | 每个 6 / 0（8K、16K 各 3 个入口） |
+| `head_T8` | 2 / 0 |
+| DFlash `dflash_lut4_h98304_kdq2t16_vk`（公开仓库） | 3 / 0 |
+| MTP `mtp_lut4_h32768_vk`（公开仓库） | 3 / 0 |
+
+两个草稿模型是在起服务时现编的（缓存目录 20:19:30 新建），**H16 上能编过**，里面没有碰到分组 conv 的问题。
+
+**速度**：用 `HF_DIR=<公开仓库> BUILD=<测试包>/target PP=0 runtime/serve_q9.sh 16384` 起服务，测法和上面的 GPU 对照一样。这次测的时候机器空闲，待机 10.9 W。
+
+| 场景 | M4 ANE（第 3 版，DFlash+MTP） | M4 GPU + DFlash | M4 GPU 不带草稿 |
+|---|---|---|---|
+| 8K 出字 tok/s（每 token 能耗） | **42.5（0.39 J）** | 38.4（约 0.93 J） | 17.2（约 1.9 J） |
+| 16K 出字 tok/s（每 token 能耗） | **41.1（0.45 J）** | 35.1（约 1.08 J） | 17.6（约 1.9 J） |
+| 冷启动读入 8K / 16K tok/s | **277 / 279** | 225 / 209 | 223 / 208 |
+| 短提示：代码 / JSON tok/s | 40.8 / 48.0 | 58.8 / 61.1 | 18.7 / 19.2 |
+| 短提示：英文散文 / 中文 tok/s | **10.4 / 10.1** | 25.4 / 20.3 | 19.3 / 19.3 |
+| 贪心 40 条（`bounds_bench greedy`） | 11.3 tok/s，1.47 J/token | — | — |
+
+- 8K/16K 填充出字测的是代码题，接受率高，所以 ANE 比 GPU + DFlash 快一点，能耗只有它的 40% 左右。16K 三次里有一次掉到 26.1 tok/s，另外两次是 42.8 和 41.1。
+- **散文和中文只有约 10 tok/s，是 GPU 不带草稿的一半**。按每轮验证可以算出 M4 上一轮（草稿加验证）约 190 ms：代码 40.8 tok/s ÷ 7.76 token/轮，中文 10.1 ÷ 1.82。M6 上每轮约 45–50 ms，M4 慢约 4 倍。接受率低的时候，这个每轮开销没有被摊薄。
+- 输出内容正常，16K 填充的代码题回答和 GPU 版意思一致。
+- 没测：`PP=1`（预填充时第 16–31 层走 GPU），以及不带草稿的 ANE 单 token 出字速度。
+
+原始结果在 `~/q9-work/results/m4_ane_v3_pp0_{speed,power}.json` 和 `q9_bnd_greedy_m4_ane_v3_pp0.json`，编译日志是 `~/q9-work/m4test3_compile.log`。
+
 ## 附：脚本（都在 `notes/m4-scripts/`）
 
 环境变量：`FORGE_DIR`（anemll-forge 目录，默认 `~/forge-9b`）；`Q9_SCRATCH`（`bisect.sh`、`cone.py`、`fresh_load.sh` 要求 `ane_load.py` 和截断出的包放在这里，默认 `~/q9-work/scratch`）。

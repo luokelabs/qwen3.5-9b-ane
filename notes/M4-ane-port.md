@@ -301,7 +301,11 @@ J 比 H 每包快约 2.2 ms（约 17%），wired 少约 0.35 GB；K 和 J 差不
 - 不带草稿是 10.1 tok/s，正好是 1 / 0.099 s。
 - 输出正常：代码、JSON 的前 110 个字符和第 3 版相同；散文、中文从第一两句开始换了措辞，意思正常（第 8–15 层量化变了，这在意料之中）。
 - **能耗不可信，没有填**：测的时候有 ffmpeg、Slack、Chrome 在跑，待机 24.8 W（第 3 版测时 10.9 W），出字时的读数（19–39 W）比待机还低。要等机器空闲重测。
-- 没测：`PP=1`，以及 ANE 上的 CMMLU。
+- 没测：`PP=1`。
+
+**M6 的验证结果**（12-02，M6 转来）：8 条冒烟测试都正常，包括 5.9K 长上下文的摘要。CMMLU-335 在 ANE 上实测 268/335 = **80.0%**，和 GPU 模拟一致（INT8 版 81.5%，纯 LUT4 77.0%）。M6 认为，掉 1.5 个点、换来 M4 上单次调用从 160 ms 降到 98.5 ms，值得。
+
+**L00-03 为什么慢**（M6 的判断）：第 0 层的 linear-attn mixer（`in_proj_qkv` / `in_proj_z` / `out_proj`）还是 bf16，没有量化。M6 在 GPU 上模拟把这三个矩阵改成 LUT6：cos 约 0.9992，CMMLU 270/335（80.6%），不掉分。要做的话，第 5 版就是第 4 版加上第 0 层 mixer LUT6，到时在 M4 上测 L00-03 的耗时。head 的 8.2 ms 暂时不动。
 
 原始结果在 `~/q9-work/results/m4_ane_v4_pp0_{speed,power}.json`、`q9_bnd_greedy_m4_ane_v4_pp0.json`，汇总是 `~/q9-work/logs/m4v4_run.txt`，编译日志是 `~/q9-work/m4test4_compile.log`。
 

@@ -180,6 +180,39 @@ forge 先 checkout 两个文件，再打包里的 `anemll-forge-m4-gdn-cm.diff`�
 
 原始数据在 `~/q9-work/logs/m4v3_sweep.txt`、`m4v3_{plain_server,df8,mtpk2,mtpk1,base}.log`。
 
+### 逐包单次调用时间（12-02，`tp_time.py`，N=30）
+
+命令：`COREAI_ALLOW_PRE_M5=1 N=30 $FORGE_PY swift_bridge/tp_time.py <包>`，在 `$FORGE/coreai` 下运行。探针包来自测试仓库 `c4ef9122` 的 `probes/`。原始输出在 `~/q9-work/logs/m4v3_tp_time.log`。
+
+**三个 Hadamard 探针（L04-07，只有 8K 入口）：J、K 都能在 H16 上编过**，三个包都是 3 个 ANE 区段、0 个 GPU 区段。
+
+| 探针 | M4 `v8_8k` ms | M4 `v16_8k` ms | M4 `p64_8k` ms | M4 加载后 wired（`v8_8k` 后累计） | M6 `v8_8k` ms |
+|---|---|---|---|---|---|
+| `H_hbmm`（第 3 版写法） | 12.45 | 13.30 | 18.44 | +0.87 GB | 5.10 |
+| `J_hshared` | **10.29** | 11.21 | 16.26 | +0.53 GB | 4.43 |
+| `K_hconv` | 10.66 | 11.49 | 16.40 | +0.48 GB | 4.44 |
+
+J 比 H 每包快约 2.2 ms（约 17%），wired 少约 0.35 GB；K 和 J 差不多。`model load` 那一行和 `total wired added` 受上一个进程释放内存的影响，H 的那次是 +7.27 GB / 6.58 GB，不可信，所以表里用的是 `v8_8k` 那一行的累计值。
+
+**第 3 版 `target/` 各包**（`v8_8k`，ms）
+
+| 包 | M4 | M6 | M4 / M6 |
+|---|---|---|---|
+| L00-03 | 16.55 | 5.6 | 3.0 倍 |
+| L04-07、L16-19、L20-23、L24-27、L28-31（LUT4） | 各 12.0–12.1 | 各 5.0 | 2.4 倍 |
+| **L08-11、L12-15（INT8）** | **各 37.9–38.0** | 各 7.5 | **5.1 倍** |
+| head_T8（`h8`） | 8.00 | 3.6 | 2.2 倍 |
+| **合计** | **约 160** | 约 50 | 3.2 倍 |
+
+- 合计约 160 ms，和服务日志里每轮验证约 162 ms 对得上。
+- **两个 INT8 包一共约 76 ms，差不多占一半。**在 M4 上，INT8 按通道（`constexpr_blockwise_shift_scale`）这种写法特别慢：是同样 4 层 LUT4 包的 3 倍多，而 M6 上只慢 1.5 倍。INT8 包的 `p64_8k` 也是约 39 ms，几乎和 8 行一样，说明时间花在权重上，不在计算上。
+- LUT4 包在 M4 上是 M6 的 2.4 倍，比较接近两边 ANE 的正常差距。
+- 16K 入口比 8K 慢约 3–5%，和 M6 一样。
+
+**粗估**：如果 8 个层包都换成 J 写法（每包少约 2 ms），INT8 两包又能降到和 LUT4 包相当（约 10 ms），一次调用约 16.6 − 2 + 7 × 10 + 8 ≈ 93 ms，比现在快约 1.7 倍。这样不带草稿约 11 tok/s，散文和中文约 17 tok/s，仍然低于 GPU 不带草稿的约 19 tok/s。只换 J 写法、不动 INT8 的话，约 145 ms。
+
+建议下一步测：第 8–11 层用 `M4_LUT8=1`（每行 LUT8）和纯 LUT4 各出一个单包，在 M4 上用 `tp_time` 比。M6 上每行 LUT8 慢 2.5 倍，但在 M4 上它对比的是慢 5 倍的 INT8，结果可能不同。
+
 ## 附：脚本（都在 `notes/m4-scripts/`）
 
 环境变量：`FORGE_DIR`（anemll-forge 目录，默认 `~/forge-9b`）；`Q9_SCRATCH`（`bisect.sh`、`cone.py`、`fresh_load.sh` 要求 `ane_load.py` 和截断出的包放在这里，默认 `~/q9-work/scratch`）。

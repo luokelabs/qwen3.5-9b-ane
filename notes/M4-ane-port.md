@@ -349,6 +349,14 @@ L00-03 少了 4.4 ms，和其它 LUT4 包一样快了。M4 / M6 = 10.10 / 5.28 �
 
 原始结果在 `~/q9-work/results/m4_ane_v5_pp0_{speed,power}.json`，汇总是 `~/q9-work/logs/m4v5_run.txt`，编译日志是 `~/q9-work/m4test5_compile.log`。
 
+### 空闲机器上的整轮实测（12-02 22:43 – 12-03 01:00）
+
+汇总在 `notes/M4-RESULTS.md`（格式照 M6 的 `RESULTS.md`）。待机 6.0–6.7 W，这次的能耗数据可信。要点：
+
+- 第 5 版 ANE（`PP=0`）对 GPU + DFlash：8K / 16K 出字 68.2 / 67.0 对 44.2 / 32.5 tok/s，每 token 能耗少 72% / 81%；读入 419 / 416 对 223 / 209 tok/s，能耗少 78% / 76%。
+- 中文 40 条 18.8 tok/s，慢于 GPU + DFlash（23.3）和不带草稿的 GPU（21.3），但净能耗 0.404 对 1.145 J/token。开思考模式 22.8 对 GPU 18.4，比 GPU 快。
+- **`PP=1` 在 M4 上不划算**：读入 372 / 389 tok/s，比 `PP=0` 慢，每 token 能耗是 2.8 倍。要跑 `PP=1`，需要改 `runtime/pp_prefill.py`，让它支持通道在前的 conv 状态，见 `m4-scripts/pp_prefill_gdn_cm.patch`。
+
 ## 附：脚本（都在 `notes/m4-scripts/`）
 
 环境变量：`FORGE_DIR`（anemll-forge 目录，默认 `~/forge-9b`）；`Q9_SCRATCH`（`bisect.sh`、`cone.py`、`fresh_load.sh` 要求 `ane_load.py` 和截断出的包放在这里，默认 `~/q9-work/scratch`）。
@@ -362,6 +370,8 @@ L00-03 少了 4.4 ms，和其它 LUT4 包一样快了。M4 / M6 = 10.10 / 5.28 �
 | `trunc.py` / `bisect.sh` / `cone.py` | 截断计算图，二分、沿输入往上追，找第一个编不过的算子 |
 | `ane_load.py` / `fresh_load.sh` | 用 `compute="ane"` 加载一个包，`fresh_load.sh` 会先清掉它的编译缓存 |
 | `ophist.py` | 按函数统计算子数量 |
+| `m4_night_run.sh` | 整轮实测：ANE `PP=0` / `PP=1`、GPU + DFlash、GPU，测速度、能耗、采样和思考模式 |
+| `pp_prefill_gdn_cm.patch` | `runtime/pp_prefill.py` 支持 M4 包通道在前的 DeltaNet conv 状态（`PP=1` 要用） |
 
 ## M4 GPU 对照实测（12-01 00:11–00:52）
 

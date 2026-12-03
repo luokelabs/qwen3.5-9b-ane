@@ -15,7 +15,10 @@ if [ "${M4:-0}" = 1 ]; then
   BUILD=${BUILD:-$Q9_MODELS/qwen35-9b-ane/m4/q9_lut4_gptq_aw_asym_mix128_l6l8_15_l0m6_kvv8}
 fi
 if [ -n "$HF_DIR" ]; then
-  SRC=$HF_DIR BUILD=${BUILD:-$HF_DIR/target} DF=${DF:-$HF_DIR/dflash/dflash_lut4_h98304_kdq2t16_vk.aimodel}
+  SRC=$HF_DIR
+  # the M6 target is target_m6/ since 2026-12-03 (target/ in older downloads)
+  [ -z "$BUILD" ] && { BUILD=$HF_DIR/target_m6; [ -d "$BUILD" ] || BUILD=$HF_DIR/target; }
+  DF=${DF:-$HF_DIR/dflash/dflash_lut4_h98304_kdq2t16_vk.aimodel}
   HY_MTP=${HY_MTP-$HF_DIR/mtp/mtp_lut4_h32768_vk.aimodel}; export PP_WEIGHTS=${PP_WEIGHTS:-$HF_DIR/gpu_half}
   # the release ships the GPU half packed (1.6 GB); rebuild the exact fp16 weights (6.7 GB, ~10 s) on first use
   if [ "${PP:-1}" = 1 ] && [ ! -d "$PP_WEIGHTS" ]; then

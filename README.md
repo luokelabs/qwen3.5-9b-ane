@@ -101,7 +101,7 @@ On an M4, serve the M4 target instead (`target_m4/`, see [M4](#m4)):
 M4=1 HF_DIR="$Q9_MODELS/Qwen3.5-9B-CoreAI-ANE" runtime/serve_q9.sh 16384
 ```
 
-To download only one target, add `--exclude "target_m4/*"` (M6) or `--exclude "target/*" --exclude "gh_packed/*"` (M4)
+To download only one target, add `--exclude "target_m4/*"` (M6) or `--exclude "target_m6/*" --exclude "gh_packed/*"` (M4)
 to `hf download`.
 
 This needs no checkpoint, GPTQ or build. The first load compiles the Core AI packages for your Mac. The GPU half of

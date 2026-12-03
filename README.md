@@ -6,7 +6,7 @@ fine-tuned. Only the target's weights are quantized, and greedy output is the ta
 
 Built on [anemll-forge](https://github.com/Anemll/anemll-forge) (MIT). Our changes to it are in
 `patches/anemll-forge/`. Prebuilt weights (9.3 GB) are at
-[luokelabs/Qwen3.5-9B-ane-16k-research](https://huggingface.co/luokelabs/Qwen3.5-9B-ane-16k-research); see
+[luokelabs/Qwen3.5-9B-CoreAI-ANE](https://huggingface.co/luokelabs/Qwen3.5-9B-CoreAI-ANE); see
 [Prebuilt weights](#prebuilt-weights). Everything can also be rebuilt from the public checkpoints.
 
 ## What is in the build
@@ -91,14 +91,14 @@ git -C "$FORGE" am "$Q9"/patches/anemll-forge/*.patch
 ### Prebuilt weights
 
 ```bash
-hf download luokelabs/Qwen3.5-9B-ane-16k-research --local-dir "$Q9_MODELS/Qwen3.5-9B-ane-16k-research"
-HF_DIR="$Q9_MODELS/Qwen3.5-9B-ane-16k-research" runtime/serve_q9.sh 16384
+hf download luokelabs/Qwen3.5-9B-CoreAI-ANE --local-dir "$Q9_MODELS/Qwen3.5-9B-CoreAI-ANE"
+HF_DIR="$Q9_MODELS/Qwen3.5-9B-CoreAI-ANE" runtime/serve_q9.sh 16384
 ```
 
 On an M4, serve the M4 target instead (`target_m4/`, see [M4](#m4)):
 
 ```bash
-M4=1 HF_DIR="$Q9_MODELS/Qwen3.5-9B-ane-16k-research" runtime/serve_q9.sh 16384
+M4=1 HF_DIR="$Q9_MODELS/Qwen3.5-9B-CoreAI-ANE" runtime/serve_q9.sh 16384
 ```
 
 To download only one target, add `--exclude "target_m4/*"` (M6) or `--exclude "target/*" --exclude "gh_packed/*"` (M4)

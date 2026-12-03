@@ -6,7 +6,7 @@ per-channel scale (the scale is a mul after the conv unless M4_FOLD_SCALE=1); fu
 constants (PROBE_KV_INT8=1, default) or LUT4. The numbers are not the GPTQ export's; only the graph shape matters here
 (does H16 compile it?).
 
-    MODEL=~/Models/Qwen3.5-9B-ane-16k-research [M4_FOLD_SCALE=1] [M4_GDN4D=1] [M4_QKV_SPLIT=1] [ATT_INT8MM=...] \
+    MODEL=~/Models/Qwen3.5-9B-CoreAI-ANE [M4_FOLD_SCALE=1] [M4_GDN4D=1] [M4_QKV_SPLIT=1] [ATT_INT8MM=...] \
       .venv/bin/python m4_probe.py <layer | lo-hi> <out.aimodel> [--ctx 8192]
 """
 from __future__ import annotations
@@ -16,7 +16,7 @@ import os
 import sys
 from pathlib import Path
 
-os.environ.setdefault("MODEL", os.path.expanduser("~/Models/Qwen3.5-9B-ane-16k-research"))
+os.environ.setdefault("MODEL", os.path.expanduser("~/Models/Qwen3.5-9B-CoreAI-ANE"))
 os.environ.setdefault("EXPORT_DIR", os.environ["MODEL"])  # unused: layer_arrays is replaced below
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np  # noqa: E402

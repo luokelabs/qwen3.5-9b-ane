@@ -12,7 +12,7 @@
 | 机器 | Mac16,10（M4，24 GB），ANE `h16g`，16 核，`BondedModeSupported=0`（不支持 bonded 编译模式） |
 | 系统 | macOS 27.2.1（26B131），Xcode 27.2，Swift 6.4.2 |
 | 代码 | qwen3.5-9b-ane `c6a27d4`；anemll-forge `703131e`，打了 `patches/anemll-forge/` 里的三个补丁；coreai-core 1.0.0b3 |
-| 权重 | `luokelabs/Qwen3.5-9B-ane-16k-research`（11-30 的发布版） |
+| 权重 | `luokelabs/Qwen3.5-9B-ane-16k-research`（11-30 的发布版，现名 `Qwen3.5-9B-CoreAI-ANE`） |
 
 ## 依次碰到的问题
 

@@ -7,7 +7,7 @@
 #   C  GPU + DFlash (gpu_df_server, greedy only): short prompts + 8K/16K, power, zh 40 greedy
 #   D  GPU plain: gpu_df_server --plain for short prompts + 8K/16K, power, zh 40 greedy; mlx_lm.server for sample/think
 Q9=${Q9:-$HOME/qwen3.5-9b-ane}; . $Q9/env.sh; S=$HOME/q9-work/scratch
-HF=$HOME/Models/Qwen3.5-9B-ane-16k-research; T=$HOME/Models/q9-ane-m4-test/target
+HF=$HOME/Models/Qwen3.5-9B-CoreAI-ANE; T=$HOME/Models/q9-ane-m4-test/target
 GM="$HOME/Library/Application Support/luoke-core/models/Qwen3.5-9B-4bit"
 R=$HOME/q9-work/results; L=$HOME/q9-work/logs; FP=$FORGE_PY
 mdscpu() { ps -Ao pcpu,comm | awk '/mds/ {s+=$1} END {print s+0}'; }

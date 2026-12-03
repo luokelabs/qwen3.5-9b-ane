@@ -6,7 +6,7 @@
 # 2026-11-26 (results 3.25): target rebuilt with GDN_P=16 + 8- and 16-row verify, drafter block 16 (15 drafts);
 # the server verifies 8 or 16 rows per cycle by recent acceptance (DF_ROWS=adaptive, DF_ADAPT=3). Previous config:
 # BUILD=$Q9_MODELS/qwen35-9b-ane/dflash/q9_lut4_gptq_aw_asym_mix128_kvv8 DF=$Q9_MODELS/qwen35-9b-ane/dflash/dflash_lut4_h98304.aimodel
-# HF_DIR=<local copy of luokelabs/Qwen3.5-9B-ane-16k-research>: serve the prebuilt release (no checkpoint, GPTQ or build needed)
+# HF_DIR=<local copy of luokelabs/Qwen3.5-9B-CoreAI-ANE>: serve the prebuilt release (no checkpoint, GPTQ or build needed)
 # M4=1: the M4 (H16) target (build/q9_build_m4.sh; HF_DIR/target_m4 in the release), pre-M5 SoCs allowed (forge patch
 # 0006), PP=0 by default: on an M4 the pipelined prefill is 7-11% slower at 2.8x the energy (docs/m4/M4-RESULTS.md)
 if [ "${M4:-0}" = 1 ]; then

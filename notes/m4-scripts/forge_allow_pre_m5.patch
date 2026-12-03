@@ -1,0 +1,25 @@
+diff --git a/scripts/ane_compile_mode.py b/scripts/ane_compile_mode.py
+index f237c5c..8984024 100644
+--- a/scripts/ane_compile_mode.py
++++ b/scripts/ane_compile_mode.py
+@@ -24,6 +24,7 @@ from dataclasses import dataclass
+ 
+ MODE_ENV = "MPSGRAPH_ANE_BONDED_COMPILE_MODE"
+ ALLOW_UNKNOWN_ENV = "COREAI_ALLOW_UNKNOWN_SOC"
++ALLOW_PRE_M5_ENV = "COREAI_ALLOW_PRE_M5"   # experimental: try pre-M5 (e.g. M4, H16) with mode 0
+ 
+ # H-number = M-generation + 12 (M5 -> H17, M6 -> H18), confirmed via ioreg.
+ _M_GENERATION_OFFSET = 12
+@@ -102,6 +103,12 @@ def apply(strict: bool = False, log=None, soc: SocInfo | None = None) -> int | N
+     """
+     log = log or (lambda m: print(m, file=sys.stderr))
+     soc = soc or detect_soc()
++    if soc.klass == "pre_m5" and os.environ.get(ALLOW_PRE_M5_ENV) == "1":
++        override = os.environ.get(MODE_ENV) or "0"
++        os.environ[MODE_ENV] = override
++        log(f"ANE compile mode policy: pre_m5 ({soc.source}) -> bonded mode {override} "
++            f"(experimental; {ALLOW_PRE_M5_ENV}=1, unvalidated)")
++        return int(override)
+     if soc.klass == "pre_m5":
+         msg = (f"Unsupported ANE target: pre-M5 SoC ({soc.source or 'generation below H17'}). "
+                f"This build supports the M5 family (H17) and M6+ (H18).")

@@ -1,0 +1,61 @@
+From a3daa2430b6447c7873941e4c2a49f7a9b907e9a Mon Sep 17 00:00:00 2001
+From: johnz1019 <johnz1019@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 12:15:40 +0800
+Subject: [PATCH 5/6] q9: M4 (H16) HAD_BMM: online block Hadamard without a
+ grouped 1x1 conv
+
+HAD_BMM=shared writes the MLP block Hadamard as per-channel signs (depthwise 1x1 conv with
+QCONV_SCALE=dw) and one shared H_1024/32 broadcast matmul; HAD_BMM=1 uses one FP16 matrix
+per block, HAD_BMM=conv a dense 1x1 conv over the blocks. The M4 ANE compiler rejects the
+grouped conv (1024-channel groups). The manifest records HAD_BMM.
+---
+ coreai/qwen38_coreai_build.py | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/coreai/qwen38_coreai_build.py b/coreai/qwen38_coreai_build.py
+index 153a73f..ff58dd9 100644
+--- a/coreai/qwen38_coreai_build.py
++++ b/coreai/qwen38_coreai_build.py
+@@ -278,8 +278,22 @@ class Hadamard(nn.Module):
+         self.conv = nn.Conv2d(n, n, 1, groups=n // block, bias=False)
+         self.conv.weight = nn.Parameter(torch.from_numpy((wt / np.sqrt(block)).astype(np.float16)).view(n, block, 1, 1),
+                                         requires_grad=False)
++        if HAD_BMM in ("shared", "conv"):  # one shared H_1024 / 32 per layer + the block signs as a per-channel scale
++            self.register_buffer("h", torch.from_numpy((h / np.sqrt(block)).astype(np.float16)))
++            self.register_buffer("signs", torch.from_numpy(signs.astype(np.float16)))
+ 
+     def forward(self, x):
++        if HAD_BMM in ("shared", "conv"):  # x M per block = H (signs * x) / 32: H symmetric, signs on the input side
++            n, t, b = x.shape[1], x.shape[3], self.h.shape[0]
++            xs = (F.conv2d(x, self.signs.view(-1, 1, 1, 1), groups=n) if QCONV_SCALE == "dw"
++                  else x * self.signs.view(1, -1, 1, 1))
++            if HAD_BMM == "conv":  # batch of n // b images through one dense 1x1 conv
++                return F.conv2d(xs.reshape(n // b, b, 1, t), self.h.view(b, b, 1, 1)).reshape(1, n, 1, t)
++            return torch.matmul(self.h.view(1, b, b), xs.reshape(n // b, b, t)).reshape(1, n, 1, t)
++        if HAD_BMM:  # M4: per-block batch matmul instead of a grouped 1x1 conv (H16 rejects the grouped conv)
++            n, t, b = x.shape[1], x.shape[3], self.conv.weight.shape[1]
++            w = self.conv.weight.view(n // b, b, b)
++            return torch.matmul(w, x.reshape(n // b, b, t)).reshape(1, n, 1, t)
+         return self.conv(x)
+ 
+ 
+@@ -354,6 +368,7 @@ GDN_FAST = os.environ.get("GDN_FAST", "1") == "1"
+ #   reshape / transpose of the in_proj output (the M4 / H16 ANE compiler rejects it). Same values; the runtime reads the
+ #   layout from the manifest numerics.
+ GDN_CM = os.environ.get("GDN_CM", "0") == "1"
++HAD_BMM = {"0": False, "1": True}.get(os.environ.get("HAD_BMM", "0"), os.environ.get("HAD_BMM"))  # M4: 1 / shared / conv
+ QCONV_SCALE = os.environ.get("QCONV_SCALE", "mul")  # mul | dw (M4: depthwise conv instead of a broadcast mul)
+ # INT8 export weights (full-attention k / v projections) stay compile-time INT8 constants with their per-channel
+ # scales; QCONV_INT8=0 expands them to dense FP16 as builds before 4 October 2026 did (byte-for-byte reproduction)
+@@ -1122,7 +1137,7 @@ def build_chunk(ck, layers: list[int], ctxs: list[int], pctxs: list[int], name:
+             "gdn_j": e0.gdn_j, "att_j": e0.att_j, "taps": e0.taps, "mb": round(mb),
+             "numerics": {"SILU": SILU, "MLP_SILU": MLP_SILU, "GDN_SQ": GDN_SQ, "GDN_SV": GDN_SV,   # fp16 fixes built in
+                          "MLP_DS_TABLE": os.environ.get("MLP_DS_TABLE"), "MLP_DS": MLP_DS, "GDN_FAST": GDN_FAST,
+-                         **({"GDN_CM": True} if GDN_CM else {}), **({"QCONV_SCALE": QCONV_SCALE} if QCONV_SCALE != "mul" else {}),
++                         **({"GDN_CM": True} if GDN_CM else {}), **({"QCONV_SCALE": QCONV_SCALE} if QCONV_SCALE != "mul" else {}), **({"HAD_BMM": HAD_BMM} if HAD_BMM else {}),
+                          "ATT_BLOCK": ATT_BLOCK, "ATT_BLOCK_PREFILL": ATT_BLOCK_PREFILL,
+                          **({"ATT_BLOCK_LONG": ATT_BLOCK_LONG, "ATT_LONG_FROM": ATT_LONG_FROM}
+                             if ATT_BLOCK_LONG != ATT_BLOCK else {}),
+-- 
+2.54.0 (Apple Git-157)
+

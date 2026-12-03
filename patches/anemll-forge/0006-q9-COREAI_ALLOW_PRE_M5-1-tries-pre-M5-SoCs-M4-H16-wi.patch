@@ -1,3 +1,14 @@
+From cdf7b767ae44feee7ba27c41df0e77d8066fc739 Mon Sep 17 00:00:00 2001
+From: stwith <35755092+stwith@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 12:15:40 +0800
+Subject: [PATCH 6/6] q9: COREAI_ALLOW_PRE_M5=1 tries pre-M5 SoCs (M4, H16)
+ with bonded compile mode 0
+
+Experimental: without it a pre-M5 SoC is refused as before.
+---
+ scripts/ane_compile_mode.py | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
 diff --git a/scripts/ane_compile_mode.py b/scripts/ane_compile_mode.py
 index f237c5c..8984024 100644
 --- a/scripts/ane_compile_mode.py
@@ -23,3 +34,6 @@ index f237c5c..8984024 100644
      if soc.klass == "pre_m5":
          msg = (f"Unsupported ANE target: pre-M5 SoC ({soc.source or 'generation below H17'}). "
                 f"This build supports the M5 family (H17) and M6+ (H18).")
+-- 
+2.54.0 (Apple Git-157)
+

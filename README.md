@@ -1,7 +1,7 @@
 # Qwen3.5-9B on the Apple Neural Engine
 
-Scripts to run the original [Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B) on the ANE of an M6 Mac mini, with
-speculative decoding, and to measure it against MLX on the GPU at matched quality. The model is not distilled or
+Scripts to run the original [Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B) on the ANE of an M6 Mac mini (and,
+with a variant build, an M4 Mac mini), with speculative decoding, and to measure it against MLX on the GPU at matched quality. The model is not distilled or
 fine-tuned. Only the target's weights are quantized, and greedy output is the target's own.
 
 Built on [anemll-forge](https://github.com/Anemll/anemll-forge) (MIT). Our changes to it are in
@@ -47,11 +47,27 @@ Sampling and thinking mode (no GPU drafter exists for these): against the GPU wi
 Energy is the whole machine (mactop), with idle included; net-of-idle numbers are in `RESULTS.md`. That file also has
 the method, the quality checks (IFEval, HumanEval+, blind Chinese writing), the per-rail power and the limits.
 
+### M4
+
+The M4 (H16) ANE compiler rejects parts of the M6 graph, and 8-bit weights run ~3.5× slower than LUT4 there. The M4
+target writes the graph in forms H16 accepts and uses LUT6 for layers 8–15 and the layer-0 mixer; it is 4.2 GB, scores
+80.3% on CMMLU-335 (M6 target 81.5%) and on an M4 Mac mini gives:
+
+| M4 Mac mini | ANE (M4 target) | GPU MLX 4-bit + DFlash | GPU MLX 4-bit |
+|---|---|---|---|
+| Chinese chat, 40 prompts: tok/s | 18.8 | 23.3 | 21.3 |
+| code / JSON, short prompts: tok/s | 72.9 / 78.8 | 62.4 / 64.0 | ~21.5 |
+| decode after 8K / 16K prompt: tok/s | 68.2 / 67.0 | 44.2 / 32.5 | 20.1 / 19.2 |
+| decode after 8K: J/token (whole machine) | 0.21 | 0.75 | 1.52 |
+| prefill 8K / 16K: tok/s | 419 / 416 | 223 / 209 | 223 / 209 |
+
+On an M4 the ANE is the better choice for long context and structured output, and the GPU for short Chinese chat and
+English prose. Details are in `RESULTS.md` and `docs/m4/`.
+
 ## Requirements
 
-- Apple Silicon Mac with the Core AI runtime (macOS 27). Measured on an M6 Mac mini, macOS 27.0.1. Other chips are
-  untested. The M4 ANE compiler rejects parts of this graph; `build/q9_build_m4.sh` writes the same weights in a form
-  meant for M4 (same speed on M6). It is not yet confirmed to compile on an M4.
+- Apple Silicon Mac with the Core AI runtime (macOS 27). Measured on an M6 Mac mini (macOS 27.0.1) and an M4 Mac mini
+  (macOS 27.2.1). M4 needs its own target (see [M4](#m4)); M5 and other chips are untested.
 - ~60 GB free disk for checkpoints, exports, builds and the GPU copy used by pipelined prefill. Measured with 32 GB RAM.
 - Python environments:
   - anemll-forge's venv (torch, coremltools, Core AI bridge). This is `FORGE_PY`.
@@ -78,6 +94,15 @@ git -C "$FORGE" am "$Q9"/patches/anemll-forge/*.patch
 hf download luokelabs/Qwen3.5-9B-ane-16k-research --local-dir "$Q9_MODELS/Qwen3.5-9B-ane-16k-research"
 HF_DIR="$Q9_MODELS/Qwen3.5-9B-ane-16k-research" runtime/serve_q9.sh 16384
 ```
+
+On an M4, serve the M4 target instead (`target_m4/`, see [M4](#m4)):
+
+```bash
+M4=1 HF_DIR="$Q9_MODELS/Qwen3.5-9B-ane-16k-research" runtime/serve_q9.sh 16384
+```
+
+To download only one target, add `--exclude "target_m4/*"` (M6) or `--exclude "target/*" --exclude "gh_packed/*"` (M4)
+to `hf download`.
 
 This needs no checkpoint, GPTQ or build. The first load compiles the Core AI packages for your Mac. The GPU half of
 the pipelined prefill ships packed (4-bit indices, 1.6 GB); on first start `runtime/gh_unpack.py` rebuilds the exact
@@ -133,6 +158,15 @@ and pauses it when free memory runs low.
    runtime/serve_q9.sh 16384            # OpenAI API on 127.0.0.1:8775, model name "q9"
    ```
    `BUILD=`, `DF=` and `HY_MTP=` pick the packages. Every other switch is documented in the script.
+   On an M4, build the M4 target instead (it also runs on an M6):
+   ```bash
+   L0MIX=1 $FORGE_PY quant/patch_lut6.py $Q9_WORK/gptq/export/q9_lut4_gptq_aw_asym_mix128 \
+       $Q9_WORK/gptq/export/q9_lut4_gptq_aw_asym_mix128_l6l8_15_l0m6 8-15 -
+   build/q9_build_m4.sh $Q9_WORK/gptq/export/q9_lut4_gptq_aw_asym_mix128_l6l8_15_l0m6 \
+       TAPS=1,5,9,13,17,21,25,29 GDN_P=16 VERIFY_ROWS=8,16
+   M4=1 runtime/serve_q9.sh 16384
+   ```
+   On an M4, compile with `COREAI_ALLOW_PRE_M5=1` (forge patch 0006; `M4=1` sets it for the server).
 5. **Measure.**
    - `eval/run_q9_serve_full.sh` runs speed and power at 8K/16K plus IFEval / HumanEval+ / CMMLU.
    - `eval/bounds_bench.py` covers CMMLU-335, Chinese writing, and greedy / sampling / thinking speed.
@@ -145,13 +179,14 @@ and pauses it when free memory runs low.
 ```
 env.sh            paths (Q9_MODELS, Q9_WORK, FORGE, FORGE_PY, MLX_PY, ...)
 patches/          anemll-forge patches (git am onto 703131e)
-quant/            GPTQ recipe, INT8 layer patch
+quant/            GPTQ recipe, INT8 layer patch, LUT6 layer patch (M4)
 build/            ANE target / DFlash / MTP Core AI builds, head-subset ranking, cache repair
 runtime/          serve script and the drafters the server imports (MTP_DRAFTER_DIR)
 distill/          drafter knowledge distillation from the ANE target
 eval/             speed, power, quality, sensitivity, GPU baselines
 data/             zh calibration rows (token ids)
 tools/            memguard
+docs/m4/          M4 results and porting log (Chinese), probe scripts
 ```
 
 ## License

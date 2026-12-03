@@ -7,6 +7,13 @@
 # the server verifies 8 or 16 rows per cycle by recent acceptance (DF_ROWS=adaptive, DF_ADAPT=3). Previous config:
 # BUILD=$Q9_MODELS/qwen35-9b-ane/dflash/q9_lut4_gptq_aw_asym_mix128_kvv8 DF=$Q9_MODELS/qwen35-9b-ane/dflash/dflash_lut4_h98304.aimodel
 # HF_DIR=<local copy of luokelabs/Qwen3.5-9B-ane-16k-research>: serve the prebuilt release (no checkpoint, GPTQ or build needed)
+# M4=1: the M4 (H16) target (build/q9_build_m4.sh; HF_DIR/target_m4 in the release), pre-M5 SoCs allowed (forge patch
+# 0006), PP=0 by default: on an M4 the pipelined prefill is 7-11% slower at 2.8x the energy (docs/m4/M4-RESULTS.md)
+if [ "${M4:-0}" = 1 ]; then
+  export COREAI_ALLOW_PRE_M5=1; PP=${PP:-0}
+  [ -n "$HF_DIR" ] && BUILD=${BUILD:-$HF_DIR/target_m4}
+  BUILD=${BUILD:-$Q9_MODELS/qwen35-9b-ane/m4/q9_lut4_gptq_aw_asym_mix128_l6l8_15_l0m6_kvv8}
+fi
 if [ -n "$HF_DIR" ]; then
   SRC=$HF_DIR BUILD=${BUILD:-$HF_DIR/target} DF=${DF:-$HF_DIR/dflash/dflash_lut4_h98304_kdq2t16_vk.aimodel}
   HY_MTP=${HY_MTP-$HF_DIR/mtp/mtp_lut4_h32768_vk.aimodel}; export PP_WEIGHTS=${PP_WEIGHTS:-$HF_DIR/gpu_half}

@@ -84,3 +84,45 @@ build).
 - "J/token" is whole-machine energy. ANE-only watts cannot be separated on M6 without root.
 - Builds take 4.8 GB (the target) + 0.8 GB (DFlash) + 0.2 GB (MTP). Pipelined prefill adds a 13 GB (on disk) GPU weight copy
   (`PP=0` avoids it).
+
+## M4 Mac mini
+
+M4 Mac mini (Mac16,10, 24 GB, ANE H16), macOS 27.2.1. Measured 2026-12-02/03 on an idle machine (6.0–6.7 W idle),
+same clients and settings as above. Full tables, per-rail power and the porting log are in `docs/m4/` (Chinese).
+
+The M4 ANE compiler rejects parts of the M6 graph, and 8-bit weights run about 3.5× slower than LUT4 there, so the M4
+target (`build/q9_build_m4.sh`, `target_m4/` in the release) differs from the M6 one:
+
+- **Graph.** DeltaNet conv state channel-major (`GDN_CM`), per-channel scales as depthwise convs (`QCONV_SCALE=dw`),
+  the block Hadamard as signs plus one shared 1024×1024 matmul (`HAD_BMM=shared`), INT8 instead of FP8 score pairs.
+- **Weights.** Layers 8–15 LUT6 instead of INT8, and the layer-0 DeltaNet mixer (bf16 in the M6 target) LUT6 as well
+  (`quant/patch_lut6.py`, `L0MIX=1`); the rest is the same GPTQ LUT4. Size 4.2 GB.
+- **Serving.** `M4=1 runtime/serve_q9.sh`: same drafters, `PP=0` by default.
+
+| | **ANE (M4 target, `PP=0`)** | GPU + DFlash | GPU | **ANE vs GPU + DFlash** | M6 ANE |
+|---|---|---|---|---|---|
+| Chinese, 40 prompts: tok/s | **18.8** | 23.3 | 21.3 | 0.81× | 40.7 |
+| Chinese: J/token (net) | **0.761 (0.404)** | 1.415 (1.145) | 1.342 (1.068) | net −65% | 0.468 (0.420) |
+| code / prose / JSON / Chinese, short prompts: tok/s | **72.9 / 17.6 / 78.8 / 18.3** | 62.4 / 27.1 / 64.0 / 21.5 | 21.4–21.7 | 1.17× / 0.65× / 1.23× / 0.85× | 135 / 37.3 / 160 / 36.4 |
+| decode after 8K prompt: tok/s, J/token (net) | **68.2, 0.211 (0.119)** | 44.2, 0.754 (0.604) | 20.1, 1.520 (1.203) | 1.54×, −72% | 142.8–147.7 |
+| decode after 16K prompt | **67.0, 0.213 (0.119)** | 32.5, 1.096 (0.891) | 19.2, 1.600 (1.268) | 2.06×, −81% | 136.7–141.3 |
+| prefill 8K: tok/s, J/token (net) | **419, 0.036 (0.021)** | 223, 0.166 (0.136) | 223, 0.162 (0.133) | 1.88×, −78% | 1157 |
+| prefill 16K | **416, 0.039 (0.024)** | 209, 0.163 (0.131) | 209, 0.162 (0.132) | 1.99×, −76% | 1127 |
+| sampling, Chinese (vs GPU without drafter) | 17.4 tok/s | | 18.5 | 0.94×, net −56% | |
+| thinking mode (vs GPU without drafter) | **22.8 tok/s** | | 18.4 | 1.24×, net −64% | |
+
+- **The M4 ANE wins on long context and structured output** (1.5–2.1× decode, ~1.9× prefill, 1.2× code / JSON) at
+  one quarter to one fifth of the energy per token.
+- **It is slower than the GPU on Chinese chat and English prose.** These accept about 2 tokens per verify cycle, and
+  one target call takes ~93 ms on the M4 (about 2× the M6), so drafting cannot hide it. Without drafting the ANE
+  gives 10.6 tok/s.
+- **`PP=1` does not pay on an M4**: the M4 GPU prefills at only ~220 tok/s, so pipelined prefill is 7–11% slower than
+  `PP=0` at 2.8× the energy. It stays the default on M6 only.
+- **Quality.** CMMLU-335 of the M4 target, measured on the ANE (on the M6, which runs the same package):
+  **80.3%** (269), against 81.5% for the M6 target and 77.0% for LUT4 in every layer. The LUT6 layers are RTN with a
+  Lloyd-Max table, not GPTQ. Smoke prompts (code, prose, Chinese, a 5.9K-token summary) all give normal output;
+  greedy speculative output equals the target's own greedy output.
+- The released `target_m4/` LUT6 tables came from an earlier revision of `patch_lut6.py`'s table fit; the current
+  script reproduces them to within 1% (0.4–0.8% of the layer 8–15 indices differ; the layer-0 mixer and every scale are
+  bit-identical).
+- Limits: one M4, one OS build, 256-token decodes; wired memory was not measured on the M4.

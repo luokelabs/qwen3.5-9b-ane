@@ -1,7 +1,7 @@
 # M4 实测汇总
 
 M4 Mac mini（Mac16,10，24 GB，ANE H16），macOS 26B131。2026-12-02 22:43 到 12-03 01:00 一次跑完，机器空闲：待机整机 6.0–6.7 W，开测前 CPU 空闲 94%，Spotlight 没在建索引。
-格式照 M6 的 `RESULTS.md`。过程和每版的细节在 `notes/M4-ane-port.md`。
+格式照 M6 的 `RESULTS.md`。过程和每版的细节在 `docs/m4/M4-ane-port.md`。
 
 ## 配置
 
@@ -91,12 +91,12 @@ M4 没有 CMMLU 数据，没在 M4 上测。以下是 M6 在 ANE 上实测的 M4
 - 测试时还有少量后台占用：node 占 5–56% 的 CPU（瞬时值），另有 WindowServer 和 Hermes 等。各组开测前 CPU 空闲都在 93–94%，待机读数 6.0–6.7 W，各组之间一致。
 - "J/token" 是整机能耗，ANE 本身的功率读不出来。
 - GPU 的采样和思考模式用的是 `mlx_lm server`，贪心用的是 `gpu_df_server.py --plain`，是两套程序（贪心 21.3 tok/s，采样 18.5 tok/s）。
-- **`PP=1` 在 M4 包上要改 `runtime/pp_prefill.py` 才能跑**：M4 包的 DeltaNet conv 状态是通道在前的 `(1, cdim, 1, P+3)`，原代码按 `(P+3, cdim)` 取前 3 行。改动在 `notes/m4-scripts/pp_prefill_gdn_cm.patch`，没提交到 `runtime/`。
+- `PP=1` 要用支持通道在前 conv 状态的 `runtime/pp_prefill.py`（M4 包的 DeltaNet conv 状态是 `(1, cdim, 1, P+3)`）；这个修改已在 `runtime/` 里。
 - 没测内存占用（wired）。
 
 ## 复现
 
-- 脚本：`notes/m4-scripts/m4_night_run.sh`。它调用的 `serve_m4.sh` 就是 `runtime/serve_q9.sh` 加一个 `PLAIN=1` 开关（不带草稿）。
+- 脚本：`docs/m4/m4-scripts/m4_night_run.sh`。它调用的 `serve_m4.sh` 是 `runtime/serve_q9.sh` 加一个不带草稿的 `PLAIN=1` 开关（没有收进仓库）；ANE 组现在可以直接用 `M4=1 runtime/serve_q9.sh`。
 - 原始结果在 M4 本机 `~/q9-work/results/`：
   - `m4_{ane_v5n_pp0,ane_v5n_pp1,gpu_dflash_n,gpu_plain_n}_{speed,power}.json`
   - `q9_bnd_{greedy,sample,think}_*.json`

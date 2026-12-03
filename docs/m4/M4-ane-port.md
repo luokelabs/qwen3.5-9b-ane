@@ -1,4 +1,7 @@
-# Qwen3.5-9B ANE 版在 M4 上跑不起来：问题说明（给同事）
+# Qwen3.5-9B ANE 移植到 M4（H16）：工作日志
+
+> 这是 2026-12-01 到 12-03 的 M4 移植工作日志，按时间记录，保留原样作存档。文中提到的 forge 补丁现在是 `patches/anemll-forge/` 的 0004–0006（`COREAI_ALLOW_PRE_M5` 是 0006，`HAD_BMM` 是 0005），`runtime/pp_prefill.py` 的通道在前修改已经合进 `runtime/`。最终结果见 `M4-RESULTS.md`，用法见仓库 README。
+
 
 2026-12-01 凌晨在 M4 Mac mini 上试的。结论：**发布的包在 M4 的 ANE 上，8 个层包全部编译失败**，Core AI 会悄悄把它们退到 GPU。只有输出头（`head_T8`）和 MTP 草稿模型能在 ANE 上编过。所以 M4 的 ANE 速度还没有测出来。
 
@@ -15,7 +18,7 @@
 
 | # | 问题 | 我做了什么 | 结果 |
 |---|---|---|---|
-| 1 | anemll-forge 不让 M5 以前的芯片运行（`scripts/ane_compile_mode.py`） | 加了一个实验开关 `COREAI_ALLOW_PRE_M5=1`，放行后用模式 0（补丁：`m4-scripts/forge_allow_pre_m5.patch`） | 能开始编译。`MPSGRAPH_ANE_BONDED_COMPILE_MODE` 设成 0、1、2 都试了，结果一样 |
+| 1 | anemll-forge 不让 M5 以前的芯片运行（`scripts/ane_compile_mode.py`） | 加了一个实验开关 `COREAI_ALLOW_PRE_M5=1`，放行后用模式 0（现为 forge 补丁 0006） | 能开始编译。`MPSGRAPH_ANE_BONDED_COMPILE_MODE` 设成 0、1、2 都试了，结果一样 |
 | 2 | 注意力里有 FP8（`ATT_INT8MM=s8,s8b,sm8,pvf8`）。每个层包里有 60 对 `coreai.quantize → f8E4M3FN → coreai.dequantize` | 用 `strip_fp8.py` 把这些成对的算子删掉，直接用 FP16 值（和你们给 M5 的做法一样） | 还是编不过 |
 | 3 | 第 8–15 层的大矩阵是 INT8 按通道量化（`blockwise_shift_scale`，si8）。L08–11、L12–15 两个包都退到了 GPU：编译缓存 9.7 GB，其他包约 0.5 GB | 用 `int8_to_lut8.py` 改成数值完全相同的每行 LUT8 | 还是编不过，原因是下面第 4 条 |
 | 4 | **真正的卡点**：连纯 LUT4 的 L04–07（没有 INT8）也编不过。单拿 `v8_8k` 一个函数，去掉 FP8 和 INT8 激活量化后仍然失败。报错只有一句：`Compiler internal error: Error: MLIR MPS to ANEC conversion failed (default/nonbonded phase)` | 用截断计算图的办法逐个算子定位（`trunc.py` + `cone.py`，每次测试前清掉该包的编译缓存） | 见下 |
@@ -115,7 +118,7 @@ w = self.conv.weight.view(G, B, B)                       # G = n // 1024 块，B
 return torch.matmul(w, x.reshape(G, B, T)).reshape(1, n, 1, T)
 ```
 
-补丁在 `m4-scripts/forge_had_bmm.patch`（环境变量 `HAD_BMM=1`，打在 `anemll-forge-m4-gdn-cm.diff` 之后）。探针用 `PROBE_ROT=1` 加旋转（`m4_probe.py`）。
+补丁当时在 `m4-scripts/forge_had_bmm.patch`（现为 forge 补丁 0005 的 `HAD_BMM=1`）（环境变量 `HAD_BMM=1`，打在 `anemll-forge-m4-gdn-cm.diff` 之后）。探针用 `PROBE_ROT=1` 加旋转（`m4_probe.py`）。
 
 **请 M6 那边**：用 `HAD_BMM=1`（或直接改成矩阵乘）重新导出 8 个层包，其他开关保持第 2 版。第 8–15 层的 INT8 这次没单独测；如果加了旋转改法后 L08-11 / L12-15 还编不过，再试 `M4_LUT8=1`。
 
@@ -351,19 +354,18 @@ L00-03 少了 4.4 ms，和其它 LUT4 包一样快了。M4 / M6 = 10.10 / 5.28 �
 
 ### 空闲机器上的整轮实测（12-02 22:43 – 12-03 01:00）
 
-汇总在 `notes/M4-RESULTS.md`（格式照 M6 的 `RESULTS.md`）。待机 6.0–6.7 W，这次的能耗数据可信。要点：
+汇总在 `docs/m4/M4-RESULTS.md`（格式照 M6 的 `RESULTS.md`）。待机 6.0–6.7 W，这次的能耗数据可信。要点：
 
 - 第 5 版 ANE（`PP=0`）对 GPU + DFlash：8K / 16K 出字 68.2 / 67.0 对 44.2 / 32.5 tok/s，每 token 能耗少 72% / 81%；读入 419 / 416 对 223 / 209 tok/s，能耗少 78% / 76%。
 - 中文 40 条 18.8 tok/s，慢于 GPU + DFlash（23.3）和不带草稿的 GPU（21.3），但净能耗 0.404 对 1.145 J/token。开思考模式 22.8 对 GPU 18.4，比 GPU 快。
-- **`PP=1` 在 M4 上不划算**：读入 372 / 389 tok/s，比 `PP=0` 慢，每 token 能耗是 2.8 倍。要跑 `PP=1`，需要改 `runtime/pp_prefill.py`，让它支持通道在前的 conv 状态，见 `m4-scripts/pp_prefill_gdn_cm.patch`。
+- **`PP=1` 在 M4 上不划算**：读入 372 / 389 tok/s，比 `PP=0` 慢，每 token 能耗是 2.8 倍。要跑 `PP=1`，`runtime/pp_prefill.py` 需要支持通道在前的 conv 状态（已合进 `runtime/`）。
 
-## 附：脚本（都在 `notes/m4-scripts/`）
+## 附：脚本（都在 `docs/m4/m4-scripts/`）
 
 环境变量：`FORGE_DIR`（anemll-forge 目录，默认 `~/forge-9b`）；`Q9_SCRATCH`（`bisect.sh`、`cone.py`、`fresh_load.sh` 要求 `ane_load.py` 和截断出的包放在这里，默认 `~/q9-work/scratch`）。
 
 | 文件 | 用途 |
 |---|---|
-| `forge_allow_pre_m5.patch` | anemll-forge：加 `COREAI_ALLOW_PRE_M5=1` |
 | `strip_fp8.py` / `strip_q8.py` | 删掉 FP8（或 FP8 加 INT8 激活）的量化、反量化成对算子 |
 | `int8_to_lut8.py` | 大 INT8 按通道权重改成等价的每行 LUT8 |
 | `fold_scale.py` | 把 LUT conv 之后的每通道缩放并进每行 LUT |
@@ -371,7 +373,6 @@ L00-03 少了 4.4 ms，和其它 LUT4 包一样快了。M4 / M6 = 10.10 / 5.28 �
 | `ane_load.py` / `fresh_load.sh` | 用 `compute="ane"` 加载一个包，`fresh_load.sh` 会先清掉它的编译缓存 |
 | `ophist.py` | 按函数统计算子数量 |
 | `m4_night_run.sh` | 整轮实测：ANE `PP=0` / `PP=1`、GPU + DFlash、GPU，测速度、能耗、采样和思考模式 |
-| `pp_prefill_gdn_cm.patch` | `runtime/pp_prefill.py` 支持 M4 包通道在前的 DeltaNet conv 状态（`PP=1` 要用） |
 
 ## M4 GPU 对照实测（12-01 00:11–00:52）
 

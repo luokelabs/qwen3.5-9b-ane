@@ -4,6 +4,8 @@ Scripts to run the original [Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B)
 with a variant build, an M4 Mac mini), with speculative decoding, and to measure it against MLX on the GPU at matched quality. The model is not distilled or
 fine-tuned. Only the target's weights are quantized, and greedy output is the target's own.
 
+Full write-up and results: [Qwen3.5-9B reaches 148 tok/s on the Apple ANE](https://luoke.ai/blog/qwen35-9b-ane?utm_source=github&utm_medium=referral)
+
 Built on [anemll-forge](https://github.com/Anemll/anemll-forge) (MIT). Our changes to it are in
 `patches/anemll-forge/`. Prebuilt weights (9.3 GB) are at
 [luokelabs/Qwen3.5-9B-CoreAI-ANE](https://huggingface.co/luokelabs/Qwen3.5-9B-CoreAI-ANE); see
